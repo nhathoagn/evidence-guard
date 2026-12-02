@@ -1,0 +1,6 @@
+{
+  "name": "evidence-guard",
+  "version": "0.1.0",
+  "description": "Blocks parity, no-bug and merge-ready claims that have no real-run evidence.",
+  "license": "MIT"
+}
