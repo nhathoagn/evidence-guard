@@ -219,7 +219,7 @@ test('pre-tool-use denies commands tampering with evidence-guard.json', (t) => {
     assert.match(denied.hookSpecificOutput.permissionDecisionReason, /evidence-guard\.json/);
 });
 
-test('stop blocks dirty edited turn without verify, passes after verify, respects stop_hook_active, and allows read-only turns', (t) => {
+test('stop blocks dirty edited turn without verify, passes after verify, respects stop_hook_active, allows read-only and doc-only turns', (t) => {
     const repo = makeTempRepo();
     t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
 
@@ -229,9 +229,18 @@ test('stop blocks dirty edited turn without verify, passes after verify, respect
     const readOnly = runStop([user('read'), call('Read', { file_path: 'app.js' }), result(), say('done')], repo);
     assert.equal(readOnly, null);
 
-    // Edit turn without verify blocks
+    // Doc/report-only write turn in an already-dirty repo passes
+    const docOnly = runStop(
+        [user('report'), call('Write', { file_path: 'works/ut-report/report.md' }), result(), say('done')],
+        repo,
+    );
+    assert.equal(docOnly, null);
+
+    // Edit code turn without verify blocks and cites resolved guard.mjs path
     const editBlocked = runStop([user('edit'), call('Edit', { file_path: 'app.js' }), result(), say('done')], repo);
     assert.equal(editBlocked.decision, 'block');
+    assert.doesNotMatch(editBlocked.reason, /\$\{CLAUDE_PLUGIN_ROOT\}/);
+    assert.match(editBlocked.reason, /node "[^"]*\/scripts\/guard\.mjs" verify/);
 
     // stop_hook_active prevents infinite loop
     const activeBypass = runStop(
@@ -249,6 +258,38 @@ test('stop blocks dirty edited turn without verify, passes after verify, respect
     assert.equal(verified.exitCode, 0);
     const editVerified = runStop([user('edit'), call('Edit', { file_path: 'app.js' }), result(), say('done')], repo);
     assert.equal(editVerified, null);
+
+    // Writing a report.md after passing verify in the same turn does not trigger stale stop block
+    fs.mkdirSync(path.join(repo, 'works', 'ut-report'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'works', 'ut-report', 'report.md'), '# UT Report\n', 'utf8');
+    const postVerifyDoc = runStop(
+        [
+            user('edit and report'),
+            call('Edit', { file_path: 'app.js' }),
+            result(),
+            call('Bash', { command: `node "${GUARD}" verify -- node -e "process.exit(0)"` }),
+            result(),
+            call('Write', { file_path: 'works/ut-report/report.md' }),
+            result(),
+            say('done'),
+        ],
+        repo,
+    );
+    assert.equal(postVerifyDoc, null);
+
+    // Editing code after verify still blocks stop
+    const postVerifyCode = runStop(
+        [
+            user('edit after verify'),
+            call('Bash', { command: `node "${GUARD}" verify -- node -e "process.exit(0)"` }),
+            result(),
+            call('Edit', { file_path: 'app.js' }),
+            result(),
+            say('done'),
+        ],
+        repo,
+    );
+    assert.equal(postVerifyCode.decision, 'block');
 });
 
 test('non-git directory degrades safely without crashing or blocking', (t) => {
@@ -259,11 +300,23 @@ test('non-git directory degrades safely without crashing or blocking', (t) => {
     assert.equal(runStop([user('edit'), call('Write', { file_path: 'a.txt' }), result(), say('ok')], nonGit), null);
 });
 
-test('session-start injects updated RULE.md', () => {
+test('session-start injects updated RULE.md with resolved guard.mjs path', () => {
     const res = runGuard('session-start', {});
     assert.equal(res.exitCode, 0);
-    assert.match(res.json.hookSpecificOutput.additionalContext, /guard\.mjs" verify/);
-    assert.match(res.json.hookSpecificOutput.additionalContext, /chưa kiểm chứng/);
+    const ctx = res.json.hookSpecificOutput.additionalContext;
+    assert.doesNotMatch(ctx, /\$\{CLAUDE_PLUGIN_ROOT\}/);
+    assert.match(ctx, /node "[^"]*\/scripts\/guard\.mjs" verify/);
+    assert.match(ctx, /chưa kiểm chứng/);
+});
+
+test('pre-tool-use block message cites resolved guard.mjs path without CLAUDE_PLUGIN_ROOT', (t) => {
+    const repo = makeTempRepo();
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+
+    const denied = runPreToolUse('git commit -m "x"', repo);
+    assert.equal(denied.hookSpecificOutput.permissionDecision, 'deny');
+    assert.doesNotMatch(denied.hookSpecificOutput.permissionDecisionReason, /\$\{CLAUDE_PLUGIN_ROOT\}/);
+    assert.match(denied.hookSpecificOutput.permissionDecisionReason, /node "[^"]*\/scripts\/guard\.mjs" verify/);
 });
 
 test('hooks.json defines SessionStart, PreToolUse, and dual command+prompt Stop hooks', () => {

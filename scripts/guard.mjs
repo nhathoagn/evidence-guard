@@ -7,6 +7,24 @@ import { runVerify } from './verify.mjs';
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 
+export const GUARD_SCRIPT_PATH = fileURLToPath(import.meta.url).replace(/\\/g, '/');
+
+export function resolveRuleText(ruleText, scriptPath = GUARD_SCRIPT_PATH) {
+    return String(ruleText ?? '').replaceAll('${CLAUDE_PLUGIN_ROOT}/scripts/guard.mjs', scriptPath);
+}
+
+function getEditedFilePath(input) {
+    return String(input?.file_path ?? input?.notebook_path ?? '').trim();
+}
+
+function isDocPath(filePath) {
+    return /\.(md|mdx|txt|rst)$/i.test(filePath);
+}
+
+function isVerifyBashTool(tool) {
+    return tool.name === 'Bash' && /guard\.mjs["']?\s+verify\b/i.test(String(tool.input?.command ?? ''));
+}
+
 function readJsonl(file) {
     const entries = [];
     for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
@@ -71,8 +89,8 @@ function isWipCommitCommand(command) {
     return Boolean(match && /^\s*WIP:/i.test(match[2]));
 }
 
-function formatVerifyHint(config) {
-    const guardRef = 'node "${CLAUDE_PLUGIN_ROOT}/scripts/guard.mjs" verify';
+function formatVerifyHint(config, scriptPath = GUARD_SCRIPT_PATH) {
+    const guardRef = `node "${scriptPath}" verify`;
     if (config.requiredChecks.length > 0) {
         return `${guardRef} --all`;
     }
@@ -149,10 +167,15 @@ export function handleStop(input) {
     const gitState = getGitState(cwd);
     if (!gitState || !gitState.dirty) return null;
 
+    let turnTools = null;
     if (input?.transcript_path && fs.existsSync(input.transcript_path)) {
         const { tools } = lastTurn(readJsonl(input.transcript_path));
-        const edited = tools.some(({ name }) => EDIT_TOOLS.has(name));
-        if (!edited) return null;
+        turnTools = tools;
+        const editCalls = tools.filter(({ name }) => EDIT_TOOLS.has(name));
+        if (editCalls.length === 0) return null;
+        if (editCalls.every(({ input: inp }) => isDocPath(getEditedFilePath(inp)))) {
+            return null;
+        }
     }
 
     const config = loadConfig(gitState.root);
@@ -163,6 +186,29 @@ export function handleStop(input) {
     });
 
     if (evalResult.ok) return null;
+
+    if (turnTools) {
+        let lastVerifyIdx = -1;
+        for (let i = turnTools.length - 1; i >= 0; i--) {
+            if (isVerifyBashTool(turnTools[i])) {
+                lastVerifyIdx = i;
+                break;
+            }
+        }
+        if (lastVerifyIdx !== -1) {
+            const editsAfterVerify = turnTools
+                .slice(lastVerifyIdx + 1)
+                .filter(({ name }) => EDIT_TOOLS.has(name));
+            const onlyStaleFromDocs =
+                editsAfterVerify.length > 0 &&
+                editsAfterVerify.every(({ input: inp }) => isDocPath(getEditedFilePath(inp))) &&
+                evalResult.missing.length === 0 &&
+                evalResult.failed.length === 0 &&
+                evalResult.mismatched.length === 0 &&
+                evalResult.stale.length > 0;
+            if (onlyStaleFromDocs) return null;
+        }
+    }
 
     return {
         decision: 'block',
@@ -183,7 +229,9 @@ function main(mode) {
         readStdin();
         const rule = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'RULE.md'), 'utf8');
         process.stdout.write(
-            JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: rule } }),
+            JSON.stringify({
+                hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: resolveRuleText(rule) },
+            }),
         );
         return;
     }
