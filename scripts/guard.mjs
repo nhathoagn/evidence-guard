@@ -3,9 +3,28 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getGitState } from './fingerprint.mjs';
 import { evaluateReceipts, loadConfig } from './receipt.mjs';
-import { runVerify } from './verify.mjs';
+import { isNoopCommand, runVerify } from './verify.mjs';
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+
+const CLAIM_PATTERNS = [
+    {
+        kind: 'legacy parity',
+        re: /giống (?:hệt )?(?:với )?hệ (?:thống )?cũ|khớp (?:với )?hệ (?:thống )?cũ|\b(?:matches|identical to|same as|parity with) (?:the )?legacy\b/i,
+    },
+    {
+        kind: 'bug-freeness',
+        re: /không (?:có|còn) (?:lỗi|bug)|hết (?:lỗi|bug)|\bno (?:more )?bugs\b|\bbug[- ]free\b|\bzero bugs\b/i,
+    },
+    {
+        kind: 'merge readiness',
+        re: /(?:đạt|sẵn sàng)(?: để)? (?:merge|release)|\bready (?:to|for) (?:merge|release|ship)\b|\bsafe to merge\b/i,
+    },
+];
+
+const HEDGE_RE =
+    /chưa kiểm chứng|chưa xác nhận|chưa chắc|chưa (?:giống|khớp|đạt|sẵn sàng)|có thể|\bunverified\b|\bnot (?:verified|yet|ready|safe)\b|\bmay\b|\bmight\b|\bprobably\b/i;
 
 export const GUARD_SCRIPT_PATH = fileURLToPath(import.meta.url).replace(/\\/g, '/');
 
@@ -51,13 +70,51 @@ export function lastTurn(entries) {
         if (isUserPrompt(entry)) start = index + 1;
     });
     const tools = [];
+    let finalText = [];
     for (const entry of entries.slice(start)) {
         if (entry.type !== 'assistant' || !Array.isArray(entry.message?.content)) continue;
         for (const block of entry.message.content) {
-            if (block.type === 'tool_use') tools.push({ name: block.name, input: block.input ?? {} });
+            if (block.type === 'tool_use') {
+                tools.push({ name: block.name, input: block.input ?? {} });
+                finalText = [];
+            } else if (block.type === 'text') {
+                finalText.push(String(block.text ?? ''));
+            }
         }
     }
-    return { tools };
+    return { tools, finalText: finalText.join('\n') };
+}
+
+function stripQuoted(text) {
+    return text
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/`[^`\n]*`/g, ' ')
+        .replace(/"[^"\n]*"/g, ' ')
+        .replace(/“[^”\n]*”/g, ' ');
+}
+
+/**
+ * Returns the first unhedged certainty claim in `text`, or null. Quoted text and code are ignored.
+ */
+export function findUnverifiedClaim(text) {
+    for (const sentence of stripQuoted(String(text ?? '')).split(/[.!?\n]+/)) {
+        if (HEDGE_RE.test(sentence)) continue;
+        for (const { kind, re } of CLAIM_PATTERNS) {
+            const match = sentence.match(re);
+            if (match) return { kind, phrase: match[0] };
+        }
+    }
+    return null;
+}
+
+function hasExecutionEvidence(tools) {
+    return tools.some(({ name, input }) =>
+        SHELL_TOOLS.has(name) ? !isNoopCommand(input?.command) : String(name).startsWith('mcp__'),
+    );
+}
+
+function hasCodeEdit(tools) {
+    return tools.some(({ name, input }) => EDIT_TOOLS.has(name) && !isDocPath(getEditedFilePath(input)));
 }
 
 /**
@@ -163,20 +220,31 @@ export function handlePreToolUse(input) {
 export function handleStop(input) {
     if (input?.stop_hook_active) return null;
 
+    const hasTranscript = Boolean(input?.transcript_path && fs.existsSync(input.transcript_path));
+    if (!hasTranscript) return checkTreeOnStop(input, null);
+
+    const turn = lastTurn(readJsonl(input.transcript_path));
+    if (hasCodeEdit(turn.tools)) {
+        const treeBlock = checkTreeOnStop(input, turn.tools);
+        if (treeBlock) return treeBlock;
+    }
+    return checkClaimOnStop(turn);
+}
+
+function checkClaimOnStop(turn) {
+    if (hasExecutionEvidence(turn.tools)) return null;
+    const claim = findUnverifiedClaim(turn.finalText);
+    if (!claim) return null;
+    return {
+        decision: 'block',
+        reason: `evidence-guard: the final answer claims ${claim.kind} ("${claim.phrase}"), but this turn ran no real check. Run a real check and quote the command and result, or mark the claim as "chưa kiểm chứng" / "unverified" and name what was not checked.`,
+    };
+}
+
+function checkTreeOnStop(input, turnTools) {
     const cwd = input?.cwd || process.cwd();
     const gitState = getGitState(cwd);
     if (!gitState || !gitState.dirty) return null;
-
-    let turnTools = null;
-    if (input?.transcript_path && fs.existsSync(input.transcript_path)) {
-        const { tools } = lastTurn(readJsonl(input.transcript_path));
-        turnTools = tools;
-        const editCalls = tools.filter(({ name }) => EDIT_TOOLS.has(name));
-        if (editCalls.length === 0) return null;
-        if (editCalls.every(({ input: inp }) => isDocPath(getEditedFilePath(inp)))) {
-            return null;
-        }
-    }
 
     const config = loadConfig(gitState.root);
     const evalResult = evaluateReceipts({
