@@ -319,7 +319,7 @@ test('pre-tool-use block message cites resolved guard.mjs path without CLAUDE_PL
     assert.match(denied.hookSpecificOutput.permissionDecisionReason, /node "[^"]*\/scripts\/guard\.mjs" verify/);
 });
 
-test('hooks.json defines SessionStart, PreToolUse, and dual command+prompt Stop hooks', () => {
+test('hooks.json defines SessionStart, PreToolUse, and one command Stop hook without an LLM prompt hook', () => {
     const hooksFile = fileURLToPath(new URL('../hooks/hooks.json', import.meta.url));
     const parsed = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
 
@@ -327,14 +327,101 @@ test('hooks.json defines SessionStart, PreToolUse, and dual command+prompt Stop 
     assert.equal(parsed.hooks.PreToolUse[0].matcher, 'Bash');
     assert.equal(parsed.hooks.PreToolUse[0].hooks[0].type, 'command');
 
-    const stopHooks = parsed.hooks.Stop[0].hooks;
-    const cmdHook = stopHooks.find((h) => h.type === 'command');
-    const promptHook = stopHooks.find((h) => h.type === 'prompt');
+    const stopHooks = parsed.hooks.Stop.flatMap((group) => group.hooks);
+    assert.equal(stopHooks.length, 1);
+    assert.equal(stopHooks[0].type, 'command');
+    assert.match(stopHooks[0].command, /guard\.mjs" stop/);
+});
 
-    assert.ok(cmdHook);
-    assert.match(cmdHook.command, /guard\.mjs" stop/);
+test('stop blocks an unhedged certainty claim when the turn ran no real check', (t) => {
+    const repo = makeTempRepo();
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
 
-    assert.ok(promptHook);
-    assert.match(promptHook.prompt, /\$ARGUMENTS/);
-    assert.match(promptHook.prompt, /stop_hook_active/);
+    const claims = [
+        'Màn này giống hệ cũ.',
+        'Đã review xong, không có bug.',
+        'PR đạt để merge.',
+        'The screen matches legacy behavior.',
+        'This change is ready to merge.',
+    ];
+    for (const text of claims) {
+        const out = runStop([user('review'), call('Read', { file_path: 'app.js' }), result(), say(text)], repo);
+        assert.equal(out?.decision, 'block', text);
+        assert.match(out.reason, /no real check/);
+    }
+
+    const noopShell = runStop(
+        [user('review'), call('Bash', { command: 'git diff' }), result(), say('Không có bug.')],
+        repo,
+    );
+    assert.equal(noopShell?.decision, 'block');
+});
+
+test('stop allows hedged, quoted, negated, or executed claims and plain answers', (t) => {
+    const repo = makeTempRepo();
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+
+    const allowed = [
+        'Chưa kiểm chứng: màn này giống hệ cũ.',
+        'Hook chặn câu "đạt để merge" khi thiếu bằng chứng.',
+        'Hook chặn cụm `không có bug`.',
+        'PR chưa đạt để merge.',
+        'This is not ready to merge yet.',
+        'It may be ready to merge, unverified.',
+        'Hàm này đọc transcript rồi trả về null.',
+    ];
+    for (const text of allowed) {
+        const out = runStop([user('q'), call('Read', { file_path: 'app.js' }), result(), say(text)], repo);
+        assert.equal(out, null, text);
+    }
+
+    const executed = runStop(
+        [user('test'), call('Bash', { command: 'npm test' }), result(), say('Không có bug.')],
+        repo,
+    );
+    assert.equal(executed, null);
+
+    const viaMcp = runStop(
+        [user('db'), call('mcp__db__query', { sql: 'select 1' }), result(), say('Giống hệ cũ.')],
+        repo,
+    );
+    assert.equal(viaMcp, null);
+
+    const claimBeforeTool = runStop(
+        [user('q'), say('Không có bug.'), call('Read', { file_path: 'app.js' }), result(), say('Đã đọc file.')],
+        repo,
+    );
+    assert.equal(claimBeforeTool, null);
+
+    const loopGuard = runStop([user('q'), say('Không có bug.')], repo, { stop_hook_active: true });
+    assert.equal(loopGuard, null);
+});
+
+test('stop runs git only for turns with code edits', (t) => {
+    const repo = makeTempRepo();
+    const traceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eg-trace-'));
+    t.after(() => {
+        fs.rmSync(repo, { recursive: true, force: true });
+        fs.rmSync(traceDir, { recursive: true, force: true });
+    });
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 2;\n', 'utf8');
+
+    const runStopTraced = (entries, traceFile) => {
+        const tFile = path.join(traceDir, `${path.basename(traceFile)}.jsonl`);
+        fs.writeFileSync(tFile, entries.map((e) => JSON.stringify(e)).join('\n'), 'utf8');
+        return runGuard('stop', { transcript_path: tFile, cwd: repo }, { cwd: repo, env: { GIT_TRACE: traceFile } }).json;
+    };
+
+    const qaTrace = path.join(traceDir, 'qa.trace');
+    assert.equal(runStopTraced([user('q'), call('Read', { file_path: 'app.js' }), result(), say('ok')], qaTrace), null);
+    assert.equal(fs.existsSync(qaTrace), false);
+
+    const docTrace = path.join(traceDir, 'doc.trace');
+    assert.equal(runStopTraced([user('d'), call('Write', { file_path: 'notes.md' }), result(), say('ok')], docTrace), null);
+    assert.equal(fs.existsSync(docTrace), false);
+
+    const editTrace = path.join(traceDir, 'edit.trace');
+    const blocked = runStopTraced([user('e'), call('Edit', { file_path: 'app.js' }), result(), say('ok')], editTrace);
+    assert.equal(blocked?.decision, 'block');
+    assert.equal(fs.existsSync(editTrace), true);
 });

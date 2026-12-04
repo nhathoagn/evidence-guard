@@ -18,12 +18,7 @@
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/guard.mjs\" stop" },
-          {
-            "type": "prompt",
-            "timeout": 30,
-            "prompt": "You are the evidence-guard Stop evaluator. Context JSON: $ARGUMENTS\n\nRule 1 (loop guard): If stop_hook_active is true in the context, immediately respond with {\"ok\": true}.\n\nRule 2: Evaluate the assistant's final response and tool activity in this turn (from transcript_path / context if available):\n- Return {\"ok\": false, \"reason\": \"<short actionable reason>\"} ONLY if the assistant makes an unhedged certainty claim in ANY language about legacy parity (e.g. matches legacy / giống hệ cũ), bug-freeness (e.g. no bugs / không có bug), or merge/release readiness (e.g. ready to merge / đạt để merge), AND:\n  1. No real runtime, API, DB, browser, or test execution in this turn produced evidence supporting that claim, OR\n  2. The run failed, or used mock/fake data without explicitly disclosing that it was mocked and naming the real variants not covered.\n- Return {\"ok\": true} for normal Q&A, code explanations, negated/hedged statements (e.g. \"chưa kiểm chứng\" / \"unverified\"), or claims backed by quoted real execution results from this turn.\n\nRespond ONLY with valid JSON: {\"ok\": true} or {\"ok\": false, \"reason\": \"...\"}."
-          }
+          { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/guard.mjs\" stop" }
         ]
       }
     ]

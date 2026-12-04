@@ -13,9 +13,10 @@ A purely mechanical Claude Code plugin for the **code → verify → commit/PR**
   - Intercepts `git commit`, `git push`, `git merge`, `gh pr create`, `gh pr merge`, and direct tampering with `evidence-guard.json`.
   - Denies execution if any required check is missing, failed (`exitCode !== 0`), stale (`treeHash` mismatch), or used a different command than configured.
   - Because `treeHash` equals `HEAD^{tree}` after a clean commit, verifying before `git commit` also satisfies `git push` / `gh pr create` without re-running.
-- **Soft Gate (`Stop`)**:
-  - **Mechanical `command` hook (`guard.mjs stop`)**: if the last turn called an editing tool (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) and the working tree is dirty without a valid passing receipt for the current `treeHash`, blocks stop once (`stop_hook_active` prevents loops).
-  - **Semantic `prompt` hook (`type: "prompt"`)**: evaluates Q&A and review turns (including read-only turns without code edits) in any language, blocking unverified certainty claims about legacy parity, bug-freeness, or merge readiness when no supporting real execution occurred or mock data was not disclosed (respects `stop_hook_active` to avoid loops).
+- **Soft Gate (`Stop`)**: one `command` hook (`guard.mjs stop`). It uses no LLM call, so a turn costs no extra tokens unless the hook blocks. It blocks stop once (`stop_hook_active` prevents loops) in two cases:
+  - **Unverified code edit**: the last turn edited a non-doc file (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`), and the working tree has no valid passing receipt for the current `treeHash`. Git runs only for turns with such an edit.
+  - **Unverified certainty claim**: the final answer claims legacy parity, bug-freeness, or merge readiness (Vietnamese or English phrases), and the turn ran no real check. A real check is a `Bash`/`PowerShell` command that is not a no-op, or an `mcp__*` tool call. Hedged sentences (`chưa kiểm chứng`, `unverified`, `may`...), negated claims, and text in quotes or code are ignored.
+  - Limits: the claim check matches fixed phrases, so other wordings pass. It does not detect undisclosed mock data. It does not run for subagents, because subagents fire `SubagentStop`, not `Stop`.
 
 ## Repo configuration (optional)
 
