@@ -36,6 +36,10 @@ export function getGitState(cwd = process.cwd()) {
     const statusOut = tryGit(['status', '--porcelain'], root) ?? '';
     const dirty = statusOut.length > 0;
 
+    if (!dirty && headTree) {
+        return { root, gitDir, head, headTree, treeHash: headTree, dirty: false };
+    }
+
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eg-idx-'));
     const tmpIndex = path.join(tmpDir, 'index');
     let treeHash;

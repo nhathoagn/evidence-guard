@@ -7,16 +7,18 @@ A purely mechanical Claude Code plugin for the **code → verify → commit/PR**
 - **SessionStart (`session-start`)**: injects `RULE.md` into the session context.
 - **Verify runner (`verify`)**: Claude must run real checks through `guard.mjs verify -- <cmd>` (or `--all` when `.evidence-guard.json` exists).
   - Refuses trivial no-op commands (`echo`, `true`, `pwd`, `ls`, `git status`, `git diff`, etc.).
-  - Executes the command, streams output, computes the canonical Git working tree hash (`git add -A` + `git write-tree` using a temporary `GIT_INDEX_FILE`), and saves a receipt in `<git-dir>/evidence-guard.json`.
+  - Executes the command, streams output, computes the canonical Git working tree hash (`HEAD^{tree}` fast path on clean trees, or `git add -A` + `git write-tree` using a temporary `GIT_INDEX_FILE` when dirty), and saves a receipt in `<git-dir>/evidence-guard.json`.
   - Editing even 1 byte afterwards changes `treeHash` and immediately makes previous receipts stale.
 - **Hard Gate (`PreToolUse` on `Bash`)**:
   - Intercepts `git commit`, `git push`, `git merge`, `gh pr create`, `gh pr merge`, and direct tampering with `evidence-guard.json`.
   - Denies execution if any required check is missing, failed (`exitCode !== 0`), stale (`treeHash` mismatch), or used a different command than configured.
   - Because `treeHash` equals `HEAD^{tree}` after a clean commit, verifying before `git commit` also satisfies `git push` / `gh pr create` without re-running.
-- **Soft Gate (`Stop`)**: one `command` hook (`guard.mjs stop`). It uses no LLM call, so a turn costs no extra tokens unless the hook blocks. It blocks stop once (`stop_hook_active` prevents loops) in two cases:
-  - **Unverified code edit**: the last turn edited a non-doc file (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`), and the working tree has no valid passing receipt for the current `treeHash`. Git runs only for turns with such an edit.
-  - **Unverified certainty claim**: the final answer claims legacy parity, bug-freeness, or merge readiness (Vietnamese or English phrases), and the turn ran no real check. A real check is a `Bash`/`PowerShell` command that is not a no-op, or an `mcp__*` tool call. Hedged sentences (`chưa kiểm chứng`, `unverified`, `may`...), negated claims, and text in quotes or code are ignored.
-  - Limits: the claim check matches fixed phrases, so other wordings pass. It does not detect undisclosed mock data. It does not run for subagents, because subagents fire `SubagentStop`, not `Stop`.
+- **Soft Gates (`Stop` & `SubagentStop`)**: pure `command` hooks (`guard.mjs stop` and `guard.mjs subagent-stop`, inspecting `agent_transcript_path` for subagents). They use no LLM call, read the turn transcript first to exit immediately without running `git` on plain Q&A turns, and block once (`stop_hook_active` prevents loops) in these cases:
+  - **Unverified code edit**: the last turn edited a non-doc file (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`), and neither `<git-dir>/evidence-guard.json` has a valid passing receipt for the current `treeHash` nor a real (non-noop, non-mock) passing shell check ran after the final code edit in the turn. (`PreToolUse` still strictly enforces `treeHash` receipts before `git commit` / `git push` / `gh pr create`.) Git runs only for turns with code edits.
+  - **Unverified certainty claim**: the final answer claims legacy parity (`"khớp hệ cũ"`), bug-freeness / clean review (`"không có bug"`, `"0 findings"`), or merge readiness (`"đạt để merge"`), and any of the following holds:
+    1. No real passing runtime check ran in the turn (no-op commands like `rg`/`grep`/`find`/`git diff` and file-read MCP tools are rejected, as are failed `is_error` runs).
+    2. The only passing checks relied on mock/fake data (`page.route`, `route.fulfill`, `mockResolvedValue`, `msw`, or custom mock/fixture files) without explicitly labeling `"mock"` / `"dữ liệu giả"` and naming the uncovered real-world/DB variants.
+  - Execution evidence and mock taint are validated directly from `turn.tools` + `tool_result` in the transcript so real passing runs do not trigger extra turns over prose formatting. Hedged sentences (`chưa kiểm chứng`, `unverified`, `may`...), negated claims, and text in quotes or code are ignored when scanning for certainty claims.
 
 ## Repo configuration (optional)
 

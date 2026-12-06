@@ -10,11 +10,12 @@ const GUARD = fileURLToPath(new URL('./guard.mjs', import.meta.url));
 
 const user = (content) => ({ type: 'user', message: { role: 'user', content } });
 const say = (text) => ({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
-const call = (name, input) => ({
+const call = (name, input, id = 'x') => ({
     type: 'assistant',
-    message: { content: [{ type: 'tool_use', id: 'x', name, input }] },
+    message: { content: [{ type: 'tool_use', id, name, input }] },
 });
-const result = () => user([{ type: 'tool_result', tool_use_id: 'x', content: 'ok' }]);
+const result = (content = 'ok', { isError = false, toolUseId = 'x' } = {}) =>
+    user([{ type: 'tool_result', tool_use_id: toolUseId, content, ...(isError ? { is_error: true } : {}) }]);
 
 function git(args, cwd) {
     return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -75,6 +76,29 @@ function runStop(entries, cwd, extra = {}) {
     try {
         fs.writeFileSync(tFile, entries.map((e) => JSON.stringify(e)).join('\n'), 'utf8');
         return runGuard('stop', { transcript_path: tFile, cwd, ...extra }, { cwd }).json;
+    } finally {
+        fs.rmSync(tDir, { recursive: true, force: true });
+    }
+}
+
+function runSubagentStop(agentEntries, cwd, { parentEntries = [], extra = {} } = {}) {
+    const tDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eg-sub-tr-'));
+    const parentFile = path.join(tDir, 'parent.jsonl');
+    const agentFile = path.join(tDir, 'agent.jsonl');
+    try {
+        fs.writeFileSync(parentFile, parentEntries.map((e) => JSON.stringify(e)).join('\n'), 'utf8');
+        fs.writeFileSync(agentFile, agentEntries.map((e) => JSON.stringify(e)).join('\n'), 'utf8');
+        return runGuard(
+            'subagent-stop',
+            {
+                hook_event_name: 'SubagentStop',
+                transcript_path: parentFile,
+                agent_transcript_path: agentFile,
+                cwd,
+                ...extra,
+            },
+            { cwd },
+        ).json;
     } finally {
         fs.rmSync(tDir, { recursive: true, force: true });
     }
@@ -319,7 +343,7 @@ test('pre-tool-use block message cites resolved guard.mjs path without CLAUDE_PL
     assert.match(denied.hookSpecificOutput.permissionDecisionReason, /node "[^"]*\/scripts\/guard\.mjs" verify/);
 });
 
-test('hooks.json defines SessionStart, PreToolUse, and one command Stop hook without an LLM prompt hook', () => {
+test('hooks.json defines SessionStart, PreToolUse, command Stop, and command SubagentStop without an LLM prompt hook', () => {
     const hooksFile = fileURLToPath(new URL('../hooks/hooks.json', import.meta.url));
     const parsed = JSON.parse(fs.readFileSync(hooksFile, 'utf8'));
 
@@ -331,6 +355,11 @@ test('hooks.json defines SessionStart, PreToolUse, and one command Stop hook wit
     assert.equal(stopHooks.length, 1);
     assert.equal(stopHooks[0].type, 'command');
     assert.match(stopHooks[0].command, /guard\.mjs" stop/);
+
+    const subagentStopHooks = parsed.hooks.SubagentStop.flatMap((group) => group.hooks);
+    assert.equal(subagentStopHooks.length, 1);
+    assert.equal(subagentStopHooks[0].type, 'command');
+    assert.match(subagentStopHooks[0].command, /guard\.mjs" subagent-stop/);
 });
 
 test('stop blocks an unhedged certainty claim when the turn ran no real check', (t) => {
@@ -340,6 +369,7 @@ test('stop blocks an unhedged certainty claim when the turn ran no real check', 
     const claims = [
         'Màn này giống hệ cũ.',
         'Đã review xong, không có bug.',
+        'Review hoàn tất: 0 findings.',
         'PR đạt để merge.',
         'The screen matches legacy behavior.',
         'This change is ready to merge.',
@@ -350,14 +380,16 @@ test('stop blocks an unhedged certainty claim when the turn ran no real check', 
         assert.match(out.reason, /no real check/);
     }
 
-    const noopShell = runStop(
-        [user('review'), call('Bash', { command: 'git diff' }), result(), say('Không có bug.')],
-        repo,
-    );
-    assert.equal(noopShell?.decision, 'block');
+    for (const cmd of ['git diff', 'rg "legacy" src/', 'grep -rn foo src/']) {
+        const noopShell = runStop(
+            [user('review'), call('Bash', { command: cmd }), result(), say('Không có bug.')],
+            repo,
+        );
+        assert.equal(noopShell?.decision, 'block', cmd);
+    }
 });
 
-test('stop allows hedged, quoted, negated, or executed claims and plain answers', (t) => {
+test('stop allows hedged, quoted, negated, or properly cited executed claims and plain answers', (t) => {
     const repo = makeTempRepo();
     t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
 
@@ -376,13 +408,18 @@ test('stop allows hedged, quoted, negated, or executed claims and plain answers'
     }
 
     const executed = runStop(
-        [user('test'), call('Bash', { command: 'npm test' }), result(), say('Không có bug.')],
+        [user('test'), call('Bash', { command: 'npm test' }), result('10 passing'), say('Đã chạy `npm test` (exit code 0), không có bug.')],
         repo,
     );
     assert.equal(executed, null);
 
     const viaMcp = runStop(
-        [user('db'), call('mcp__db__query', { sql: 'select 1' }), result(), say('Giống hệ cũ.')],
+        [
+            user('db'),
+            call('mcp__db__query', { sql: 'select count(*) from orders' }),
+            result('row count: 12'),
+            say('Đã chạy `mcp__db__query` (`select count(*) from orders`, row count: 12), kết quả giống hệ cũ.'),
+        ],
         repo,
     );
     assert.equal(viaMcp, null);
@@ -397,7 +434,7 @@ test('stop allows hedged, quoted, negated, or executed claims and plain answers'
     assert.equal(loopGuard, null);
 });
 
-test('stop runs git only for turns with code edits', (t) => {
+test('scenario (a): pure Q&A turn exits quickly without running git or hashing repo', (t) => {
     const repo = makeTempRepo();
     const traceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eg-trace-'));
     t.after(() => {
@@ -413,7 +450,13 @@ test('stop runs git only for turns with code edits', (t) => {
     };
 
     const qaTrace = path.join(traceDir, 'qa.trace');
-    assert.equal(runStopTraced([user('q'), call('Read', { file_path: 'app.js' }), result(), say('ok')], qaTrace), null);
+    assert.equal(
+        runStopTraced(
+            [user('Giải thích hàm getGitState'), call('Read', { file_path: 'app.js' }), result(), say('Hàm trả về SHA tree.')],
+            qaTrace,
+        ),
+        null,
+    );
     assert.equal(fs.existsSync(qaTrace), false);
 
     const docTrace = path.join(traceDir, 'doc.trace');
@@ -424,4 +467,252 @@ test('stop runs git only for turns with code edits', (t) => {
     const blocked = runStopTraced([user('e'), call('Edit', { file_path: 'app.js' }), result(), say('ok')], editTrace);
     assert.equal(blocked?.decision, 'block');
     assert.equal(fs.existsSync(editTrace), true);
+});
+
+test('scenario (b): blocks legacy parity claims backed only by unlabeled mock data, allows properly disclosed mock', (t) => {
+    const repo = makeTempRepo();
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+
+    // 1. Playwright page.route / route.fulfill read in same turn, unlabeled parity claim
+    const playwrightMock = runStop(
+        [
+            user('Check legacy parity'),
+            call('Read', { file_path: 'tests/parity.spec.ts' }),
+            result('await page.route("**/api/orders", (route) => route.fulfill({ json: [] }));'),
+            call('Bash', { command: 'npx playwright test tests/parity.spec.ts' }),
+            result('1 passed'),
+            say('Đã chạy `npx playwright test tests/parity.spec.ts` (exit code 0), màn này khớp hệ cũ.'),
+        ],
+        repo,
+    );
+    assert.equal(playwrightMock?.decision, 'block');
+    assert.match(playwrightMock.reason, /mock\/fake data/i);
+
+    // 2. mockResolvedValue in unit test
+    const jestMock = runStop(
+        [
+            user('Check parity'),
+            call('Read', { file_path: 'src/order.test.ts' }),
+            result('fetchOrders.mockResolvedValue({ status: "OK" });'),
+            call('Bash', { command: 'npx vitest run src/order.test.ts' }),
+            result('1 passed'),
+            say('Đã chạy `npx vitest run src/order.test.ts` (exit code 0), khớp hệ cũ.'),
+        ],
+        repo,
+    );
+    assert.equal(jestMock?.decision, 'block');
+    assert.match(jestMock.reason, /mockResolvedValue/i);
+
+    // 3. msw / custom fixtures in test output
+    const mswMock = runStop(
+        [
+            user('Check parity'),
+            call('Bash', { command: 'npm test -- tests/fixtures/orders.test.ts' }),
+            result('setupServer(msw) ok'),
+            say('Đã chạy `npm test` (exit code 0), không có bug.'),
+        ],
+        repo,
+    );
+    assert.equal(mswMock?.decision, 'block');
+
+    // 4. Mentions "mock" but omits uncovered real-world/DB variants -> still blocked
+    const partialDisclosure = runStop(
+        [
+            user('Check parity'),
+            call('Read', { file_path: 'tests/parity.spec.ts' }),
+            result('await page.route("**/api/orders", (r) => r.fulfill({ json: [] }));'),
+            call('Bash', { command: 'npx playwright test tests/parity.spec.ts' }),
+            result('1 passed'),
+            say('Đã chạy `npx playwright test tests/parity.spec.ts` (exit code 0) với mock, màn này khớp hệ cũ.'),
+        ],
+        repo,
+    );
+    assert.equal(partialDisclosure?.decision, 'block');
+
+    // 5. Explicitly labels "mock" / "dữ liệu giả" AND names uncovered real DB variants + command + exit code 0 -> passes
+    const fullDisclosure = runStop(
+        [
+            user('Check parity'),
+            call('Read', { file_path: 'tests/parity.spec.ts' }),
+            result('await page.route("**/api/orders", (r) => r.fulfill({ json: [] }));'),
+            call('Bash', { command: 'npx playwright test tests/parity.spec.ts' }),
+            result('1 passed'),
+            say(
+                'Đã chạy `npx playwright test tests/parity.spec.ts` (exit code 0) bằng mock / dữ liệu giả, logic hiển thị khớp hệ cũ trong phạm vi mock; chưa kiểm tra các biến thể mã dữ liệu cũ trong DB thực tế (ví dụ status PENDING_LEGACY, CANCELLED_V1).',
+            ),
+        ],
+        repo,
+    );
+    assert.equal(fullDisclosure, null);
+});
+
+test('scenario (c): allows claims backed by passing real checks in transcript (even without prose metric ceremony), blocks failed checks', (t) => {
+    const repo = makeTempRepo();
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+
+    // Terse answer backed by passing non-mock check in transcript -> passes without extra formatting turn
+    const tersePassed = runStop(
+        [
+            user('Verify'),
+            call('Bash', { command: 'node scripts/side-by-side.mjs' }),
+            result('all matched'),
+            say('Kết quả khớp hệ cũ, không có bug.'),
+        ],
+        repo,
+    );
+    assert.equal(tersePassed, null);
+
+    // Failed tool_result (is_error: true) -> blocked
+    const failedRun = runStop(
+        [
+            user('Verify'),
+            call('Bash', { command: 'node scripts/side-by-side.mjs' }),
+            result('Mismatch on row 3', { isError: true }),
+            say('Đã chạy `node scripts/side-by-side.mjs` (exit code 0), khớp hệ cũ.'),
+        ],
+        repo,
+    );
+    assert.equal(failedRun?.decision, 'block');
+    assert.match(failedRun.reason, /failed/i);
+
+    // Real command + exit code 0 + row count -> passes
+    const passExitAndRows = runStop(
+        [
+            user('Verify'),
+            call('Bash', { command: 'node scripts/side-by-side.mjs' }),
+            result('128 rows matched'),
+            say('Đã chạy `node scripts/side-by-side.mjs` (exit code 0, row count: 128), kết quả khớp hệ cũ và đạt để merge.'),
+        ],
+        repo,
+    );
+    assert.equal(passExitAndRows, null);
+
+    // Real curl + HTTP 200 -> passes
+    const passHttp = runStop(
+        [
+            user('Verify API'),
+            call('Bash', { command: 'curl -i http://127.0.0.1:3000/api/orders' }),
+            result('HTTP/1.1 200 OK'),
+            say('Đã chạy `curl -i http://127.0.0.1:3000/api/orders` (HTTP 200 OK), kết quả khớp hệ cũ.'),
+        ],
+        repo,
+    );
+    assert.equal(passHttp, null);
+});
+
+test('scenario (d): SubagentStop inspects agent_transcript_path (not parent transcript_path) and enforces evidence', (t) => {
+    const repo = makeTempRepo();
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+
+    // 1. Clean parent transcript, but subagent returns "0 findings" / "khớp hệ cũ" without real run -> blocked
+    const subagentUnverified = runSubagentStop(
+        [user('Review PR'), call('Read', { file_path: 'app.js' }), result(), say('Đã review kỹ: 0 findings, không có bug.')],
+        repo,
+        { parentEntries: [user('parent'), say('ok')] },
+    );
+    assert.equal(subagentUnverified?.decision, 'block');
+    assert.match(subagentUnverified.reason, /no real check/);
+
+    // 2. Subagent returns "khớp hệ cũ" from unlabeled mock -> blocked
+    const subagentMock = runSubagentStop(
+        [
+            user('Verify parity'),
+            call('Read', { file_path: 'tests/parity.spec.ts' }),
+            result('page.route("**/api", r => r.fulfill({ status: 200 }))'),
+            call('Bash', { command: 'npx playwright test tests/parity.spec.ts' }),
+            result('1 passed'),
+            say('Đã chạy `npx playwright test tests/parity.spec.ts` (exit code 0), khớp hệ cũ.'),
+        ],
+        repo,
+    );
+    assert.equal(subagentMock?.decision, 'block');
+    assert.match(subagentMock.reason, /mock\/fake data/i);
+
+    // 3. Parent transcript has an unverified claim, but agent_transcript_path is properly verified -> passes
+    const subagentVerified = runSubagentStop(
+        [
+            user('Verify parity'),
+            call('Bash', { command: 'node scripts/side-by-side.mjs' }),
+            result('row count: 50'),
+            say('Đã chạy `node scripts/side-by-side.mjs` (exit code 0, row count: 50), 0 findings và khớp hệ cũ.'),
+        ],
+        repo,
+        { parentEntries: [user('parent'), say('Khớp hệ cũ.')] },
+    );
+    assert.equal(subagentVerified, null);
+
+    // 4. stop_hook_active: true prevents loop
+    const subagentLoop = runSubagentStop(
+        [user('Review'), say('0 findings, không có bug.')],
+        repo,
+        { extra: { stop_hook_active: true } },
+    );
+    assert.equal(subagentLoop, null);
+});
+
+test('stop avoids ceremonial extra turn when a real passing Bash check ran after the last code edit, while PreToolUse still gates git commit', (t) => {
+    const repo = makeTempRepo();
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 2;\n', 'utf8');
+
+    // Case 1: unwrapped real passing Bash check after last Edit -> Stop allows, PreToolUse still denies commit
+    const passAfterEdit = runStop(
+        [
+            user('fix'),
+            call('Edit', { file_path: 'app.js' }),
+            result(),
+            call('Bash', { command: 'npm test' }),
+            result('12 passing'),
+            say('Đã sửa xong.'),
+        ],
+        repo,
+    );
+    assert.equal(passAfterEdit, null);
+    const deniedCommit = runPreToolUse('git commit -m "fix"', repo);
+    assert.equal(deniedCommit.hookSpecificOutput.permissionDecision, 'deny');
+
+    // Case 2: failed check after Edit -> Stop still blocks
+    const failAfterEdit = runStop(
+        [
+            user('fix'),
+            call('Edit', { file_path: 'app.js' }),
+            result(),
+            call('Bash', { command: 'npm test' }),
+            result('1 failing', { isError: true }),
+            say('Đã sửa xong.'),
+        ],
+        repo,
+    );
+    assert.equal(failAfterEdit?.decision, 'block');
+
+    // Case 3: mock-tainted check after Edit without guard.mjs verify -> Stop still blocks
+    const mockAfterEdit = runStop(
+        [
+            user('fix'),
+            call('Read', { file_path: 'tests/p.spec.ts' }),
+            result('await page.route("**/api", (r) => r.fulfill({ json: [] }));'),
+            call('Edit', { file_path: 'app.js' }),
+            result(),
+            call('Bash', { command: 'npx playwright test tests/p.spec.ts' }),
+            result('1 passed'),
+            say('Đã sửa xong.'),
+        ],
+        repo,
+    );
+    assert.equal(mockAfterEdit?.decision, 'block');
+
+    // Case 4: Edit after check -> Stop still blocks
+    const editAfterCheck = runStop(
+        [
+            user('fix'),
+            call('Bash', { command: 'npm test' }),
+            result('ok'),
+            call('Edit', { file_path: 'app.js' }),
+            result(),
+            say('done'),
+        ],
+        repo,
+    );
+    assert.equal(editAfterCheck?.decision, 'block');
 });

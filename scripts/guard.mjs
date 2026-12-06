@@ -6,25 +6,55 @@ import { evaluateReceipts, loadConfig } from './receipt.mjs';
 import { isNoopCommand, runVerify } from './verify.mjs';
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+const FILE_TOOLS = new Set(['Read', ...EDIT_TOOLS]);
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+const FILE_READ_MCP_RE = /^mcp__(?:filesystem|files)__(?:read|list|search|get)/i;
 
 const CLAIM_PATTERNS = [
     {
         kind: 'legacy parity',
-        re: /giống (?:hệt )?(?:với )?hệ (?:thống )?cũ|khớp (?:với )?hệ (?:thống )?cũ|\b(?:matches|identical to|same as|parity with) (?:the )?legacy\b/i,
+        re: /giống (?:hệt )?(?:với )?hệ (?:thống )?cũ|khớp (?:hệt |hoàn toàn )?(?:với )?hệ (?:thống )?cũ|tương đương (?:với )?hệ (?:thống )?cũ|\b(?:matches|identical to|same as|equivalent to|parity with) (?:the )?legacy\b/i,
     },
     {
         kind: 'bug-freeness',
-        re: /không (?:có|còn) (?:lỗi|bug)|hết (?:lỗi|bug)|\bno (?:more )?bugs\b|\bbug[- ]free\b|\bzero bugs\b/i,
+        re: /không (?:có|còn|phát hiện) (?:lỗi|bug|vấn đề|finding)(?: nào)?|hết (?:lỗi|bug)|sạch (?:lỗi|bug)|\b(?:0|zero|no)\s+findings?\b|\bfindings?\s*:\s*(?:0|none)\b|\bno (?:more )?(?:bugs|issues|defects|regressions)\b|\bbug[- ]free\b|\bzero (?:bugs|issues|regressions)\b/i,
     },
     {
         kind: 'merge readiness',
-        re: /(?:đạt|sẵn sàng)(?: để)? (?:merge|release)|\bready (?:to|for) (?:merge|release|ship)\b|\bsafe to merge\b/i,
+        re: /(?:đạt|sẵn sàng|an toàn|đủ điều kiện)(?: để)? (?:merge|release|deploy)|\bready (?:to|for) (?:merge|release|ship|deploy)\b|\bsafe to (?:merge|release|ship|deploy)\b/i,
     },
 ];
 
 const HEDGE_RE =
-    /chưa kiểm chứng|chưa xác nhận|chưa chắc|chưa (?:giống|khớp|đạt|sẵn sàng)|có thể|\bunverified\b|\bnot (?:verified|yet|ready|safe)\b|\bmay\b|\bmight\b|\bprobably\b/i;
+    /chưa kiểm chứng|chưa xác nhận|chưa chắc|chưa (?:giống|khớp|đạt|sẵn sàng)|không (?:khớp|giống)|có thể|\bunverified\b|\bnot (?:verified|yet|ready|safe)\b|\bmay\b|\bmight\b|\bprobably\b/i;
+
+const MOCK_INDICATORS = [
+    {
+        label: 'page.route / route.fulfill',
+        re: /\b(?:page|context)\.route\s*\(|\broute\.(?:fulfill|abort|continue)\s*\(|\bcy\.intercept\s*\(/,
+    },
+    {
+        label: 'mockResolvedValue / spy mock',
+        re: /\b(?:mockResolvedValue(?:Once)?|mockRejectedValue(?:Once)?|mockReturnValue(?:Once)?|mockImplementation(?:Once)?)\b|\b(?:vi|jest)\.(?:mock|doMock|spyOn)\s*\(|\bsinon\.(?:stub|mock|fake)\b/,
+    },
+    {
+        label: 'msw / HTTP mock',
+        re: /\bmsw\b|\bsetupServer\s*\(|\bsetupWorker\s*\(|\bHttpResponse\.json\s*\(|\bnock\s*\(|\bfetchMock\b/,
+    },
+    {
+        label: 'custom mock/fixture',
+        re: /(?:^|[\s"'`\\/._-])(?:__mocks__|__fixtures__|fixtures?|mocks?|fake[-_]?data|dummy[-_]?data)(?:[\s"'`\\/._-]|$)|\b(?:mockData|fakeData|dummyData|mockResponse|mockPayload|fixtureData)\b/i,
+    },
+];
+
+const MOCK_LABEL_RE = /\bmock(?:ed|ing|s)?\b|dữ liệu giả|giả lập|\bfake data\b/i;
+const UNCOVERED_GAP_RE =
+    /(?:chưa|không)\s+(?:được\s+)?(?:phủ|bao phủ|kiểm tra|kiểm chứng|test|chạy|cover|xác nhận)|ngoài phạm vi|\bnot\s+(?:yet\s+)?covered\b|\buncovered\b|\buntested\b|\bnot\s+(?:tested|verified|checked)\s+(?:against|with|on)\b/i;
+const REAL_VARIANT_RE =
+    /(?:biến thể|trường hợp|mã\s+dữ\s+liệu|dữ\s+liệu\s+(?:cũ|thật|thực tế|production|prod)|bản\s+ghi|hệ\s+cũ|\bdb\b|database|production|legacy|real[- ](?:world|data|db|records|variants)|\bvariants?\b)/i;
+
+const TEST_RUNNER_RE =
+    /\b(?:playwright|vitest|jest|cypress|mocha|pytest)\b|(?:npm|pnpm|yarn|bun|npx)\s+[^\n]*\btest\b|\bnode\s+--test\b/i;
 
 export const GUARD_SCRIPT_PATH = fileURLToPath(import.meta.url).replace(/\\/g, '/');
 
@@ -64,6 +94,26 @@ function isUserPrompt(entry) {
     return Array.isArray(content) && !content.some((block) => block.type === 'tool_result');
 }
 
+function extractToolResultText(content) {
+    if (typeof content === 'string') return content;
+    if (!Array.isArray(content)) return '';
+    return content
+        .map((item) => (typeof item === 'string' ? item : String(item?.text ?? item?.content ?? '')))
+        .filter(Boolean)
+        .join('\n');
+}
+
+function findMatchingTool(tools, toolUseId) {
+    if (!toolUseId) return null;
+    for (let i = tools.length - 1; i >= 0; i--) {
+        if (tools[i].id === toolUseId && tools[i].results.length === 0) return tools[i];
+    }
+    for (let i = tools.length - 1; i >= 0; i--) {
+        if (tools[i].id === toolUseId) return tools[i];
+    }
+    return null;
+}
+
 export function lastTurn(entries) {
     let start = 0;
     entries.forEach((entry, index) => {
@@ -72,13 +122,30 @@ export function lastTurn(entries) {
     const tools = [];
     let finalText = [];
     for (const entry of entries.slice(start)) {
-        if (entry.type !== 'assistant' || !Array.isArray(entry.message?.content)) continue;
-        for (const block of entry.message.content) {
-            if (block.type === 'tool_use') {
-                tools.push({ name: block.name, input: block.input ?? {} });
-                finalText = [];
-            } else if (block.type === 'text') {
-                finalText.push(String(block.text ?? ''));
+        if (entry.type === 'assistant' && Array.isArray(entry.message?.content)) {
+            for (const block of entry.message.content) {
+                if (block.type === 'tool_use') {
+                    tools.push({
+                        id: block.id ?? '',
+                        name: block.name,
+                        input: block.input ?? {},
+                        results: [],
+                        hasError: false,
+                    });
+                    finalText = [];
+                } else if (block.type === 'text') {
+                    finalText.push(String(block.text ?? ''));
+                }
+            }
+            continue;
+        }
+        if (entry.type === 'user' && Array.isArray(entry.message?.content)) {
+            for (const block of entry.message.content) {
+                if (block.type !== 'tool_result') continue;
+                const target = findMatchingTool(tools, block.tool_use_id);
+                if (!target) continue;
+                target.results.push(extractToolResultText(block.content));
+                if (block.is_error === true) target.hasError = true;
             }
         }
     }
@@ -97,7 +164,7 @@ function stripQuoted(text) {
  * Returns the first unhedged certainty claim in `text`, or null. Quoted text and code are ignored.
  */
 export function findUnverifiedClaim(text) {
-    for (const sentence of stripQuoted(String(text ?? '')).split(/[.!?\n]+/)) {
+    for (const sentence of stripQuoted(String(text ?? '')).split(/(?<![0-9])\.(?![0-9])|[!?\n]+/)) {
         if (HEDGE_RE.test(sentence)) continue;
         for (const { kind, re } of CLAIM_PATTERNS) {
             const match = sentence.match(re);
@@ -107,10 +174,81 @@ export function findUnverifiedClaim(text) {
     return null;
 }
 
-function hasExecutionEvidence(tools) {
-    return tools.some(({ name, input }) =>
-        SHELL_TOOLS.has(name) ? !isNoopCommand(input?.command) : String(name).startsWith('mcp__'),
-    );
+function isExecutionTool(tool) {
+    if (SHELL_TOOLS.has(tool.name)) return !isNoopCommand(tool.input?.command);
+    return String(tool.name).startsWith('mcp__') && !FILE_READ_MCP_RE.test(String(tool.name));
+}
+
+function findMockLabels(text) {
+    const labels = [];
+    for (const { label, re } of MOCK_INDICATORS) {
+        if (re.test(text)) labels.push(label);
+    }
+    return labels;
+}
+
+function collectTurnFileMockSignals(tools) {
+    const signals = [];
+    for (const tool of tools) {
+        if (!FILE_TOOLS.has(tool.name)) continue;
+        const filePath = getEditedFilePath(tool.input);
+        const text = [
+            filePath,
+            String(tool.input?.content ?? ''),
+            String(tool.input?.new_string ?? ''),
+            tool.input?.edits ? JSON.stringify(tool.input.edits) : '',
+            tool.results.join('\n'),
+        ].join('\n');
+        const labels = findMockLabels(text);
+        if (labels.length > 0) {
+            signals.push({ filePath, labels });
+        }
+    }
+    return signals;
+}
+
+function isTestRunnerCommand(tool) {
+    return SHELL_TOOLS.has(tool.name) && TEST_RUNNER_RE.test(String(tool.input?.command ?? ''));
+}
+
+function commandReferencesTaintedFile(tool, taintedFiles) {
+    if (!SHELL_TOOLS.has(tool.name)) return false;
+    const haystack = `${String(tool.input?.command ?? '')}\n${tool.results.join('\n')}`.toLowerCase();
+    for (const filePath of taintedFiles) {
+        if (!filePath) continue;
+        const normalized = filePath.replace(/\\/g, '/').toLowerCase();
+        const base = path.posix.basename(normalized);
+        if (haystack.includes(normalized) || (base.length >= 4 && haystack.includes(base))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function detectMockTaint(execTool, fileMockSignals) {
+    const directText = `${JSON.stringify(execTool.input)}\n${execTool.results.join('\n')}`;
+    const directLabels = findMockLabels(directText);
+    if (directLabels.length > 0) {
+        return { tainted: true, labels: directLabels };
+    }
+    if (fileMockSignals.length > 0) {
+        const taintedFiles = fileMockSignals.map((s) => s.filePath).filter(Boolean);
+        if (isTestRunnerCommand(execTool) || commandReferencesTaintedFile(execTool, taintedFiles)) {
+            const labels = [...new Set(fileMockSignals.flatMap((s) => s.labels))];
+            return { tainted: true, labels };
+        }
+    }
+    return { tainted: false, labels: [] };
+}
+
+function hasMockDisclosure(text) {
+    return MOCK_LABEL_RE.test(text) && UNCOVERED_GAP_RE.test(text) && REAL_VARIANT_RE.test(text);
+}
+
+function unwrapVerifyCommand(command) {
+    const cmd = String(command ?? '').trim();
+    const verifyMatch = cmd.match(/guard\.mjs["']?\s+verify\b[\s\S]*?\s--\s+([\s\S]+)$/i);
+    return verifyMatch ? verifyMatch[1].trim() : cmd;
 }
 
 function hasCodeEdit(tools) {
@@ -214,31 +352,144 @@ export function handlePreToolUse(input) {
     };
 }
 
-/**
- * Stop hook handler: blocks once if code was edited in the last turn and working tree lacks a passing receipt.
- */
-export function handleStop(input) {
+function evaluateStop(input, mode) {
     if (input?.stop_hook_active) return null;
 
-    const hasTranscript = Boolean(input?.transcript_path && fs.existsSync(input.transcript_path));
-    if (!hasTranscript) return checkTreeOnStop(input, null);
+    const isSubagent =
+        mode === 'subagent-stop' ||
+        input?.hook_event_name === 'SubagentStop' ||
+        Boolean(input?.agent_transcript_path);
+    const transcriptPath = isSubagent ? input?.agent_transcript_path : input?.transcript_path;
+    const hasTranscript = Boolean(transcriptPath && fs.existsSync(transcriptPath));
 
-    const turn = lastTurn(readJsonl(input.transcript_path));
-    if (hasCodeEdit(turn.tools)) {
-        const treeBlock = checkTreeOnStop(input, turn.tools);
-        if (treeBlock) return treeBlock;
+    if (hasTranscript) {
+        const turn = lastTurn(readJsonl(transcriptPath));
+        if (!turn.finalText.trim() && typeof input?.last_assistant_message === 'string') {
+            turn.finalText = input.last_assistant_message;
+        }
+        const editedCode = hasCodeEdit(turn.tools);
+        const claim = findUnverifiedClaim(turn.finalText);
+
+        if (!editedCode && !claim) return null;
+
+        if (editedCode) {
+            const treeBlock = checkTreeOnStop(input, turn.tools);
+            if (treeBlock) return treeBlock;
+        }
+        if (claim) {
+            return checkClaimOnStop(turn, claim);
+        }
+        return null;
     }
-    return checkClaimOnStop(turn);
+
+    if (typeof input?.last_assistant_message === 'string') {
+        const claim = findUnverifiedClaim(input.last_assistant_message);
+        if (claim) {
+            return checkClaimOnStop({ tools: [], finalText: input.last_assistant_message }, claim);
+        }
+        return null;
+    }
+
+    if (!isSubagent) {
+        return checkTreeOnStop(input, null);
+    }
+    return null;
 }
 
-function checkClaimOnStop(turn) {
-    if (hasExecutionEvidence(turn.tools)) return null;
-    const claim = findUnverifiedClaim(turn.finalText);
+/**
+ * Stop hook handler: blocks once if code was edited without a passing receipt or a certainty claim lacks valid evidence.
+ */
+export function handleStop(input) {
+    return evaluateStop(input, 'stop');
+}
+
+/**
+ * SubagentStop hook handler: evaluates `agent_transcript_path` (never parent `transcript_path`) for unverified claims or edits.
+ */
+export function handleSubagentStop(input) {
+    return evaluateStop(input, 'subagent-stop');
+}
+
+function checkClaimOnStop(turn, claim = findUnverifiedClaim(turn.finalText)) {
     if (!claim) return null;
-    return {
-        decision: 'block',
-        reason: `evidence-guard: the final answer claims ${claim.kind} ("${claim.phrase}"), but this turn ran no real check. Run a real check and quote the command and result, or mark the claim as "chưa kiểm chứng" / "unverified" and name what was not checked.`,
-    };
+
+    const execTools = turn.tools.filter(isExecutionTool);
+    if (execTools.length === 0) {
+        return {
+            decision: 'block',
+            reason: `evidence-guard: the final answer claims ${claim.kind} ("${claim.phrase}"), but this turn ran no real check. Run a real check and quote the command and concrete result (exit code, HTTP status, or row count), or mark the claim as "chưa kiểm chứng" / "unverified" and name what was not checked.`,
+        };
+    }
+
+    const succeededExecs = execTools.filter(
+        (t) => !t.hasError && !t.results.some((r) => /\[evidence-guard\] FAIL\b/i.test(r)),
+    );
+    if (succeededExecs.length === 0) {
+        return {
+            decision: 'block',
+            reason: `evidence-guard: the final answer claims ${claim.kind} ("${claim.phrase}"), but the executed check(s) in this turn failed. Fix and re-run verification, or report the failure / mark as "chưa kiểm chứng" / "unverified".`,
+        };
+    }
+
+    const fileMockSignals = collectTurnFileMockSignals(turn.tools);
+    const cleanExecs = [];
+    const mockExecs = [];
+    const mockLabels = new Set();
+
+    for (const execTool of succeededExecs) {
+        const taint = detectMockTaint(execTool, fileMockSignals);
+        if (taint.tainted) {
+            mockExecs.push(execTool);
+            for (const label of taint.labels) mockLabels.add(label);
+        } else {
+            cleanExecs.push(execTool);
+        }
+    }
+
+    if (cleanExecs.length === 0 && mockExecs.length > 0 && !hasMockDisclosure(turn.finalText)) {
+        const detected = [...mockLabels].join(', ');
+        return {
+            decision: 'block',
+            reason: `evidence-guard: the final answer claims ${claim.kind} ("${claim.phrase}") using only mock/fake data (${detected}) without proper disclosure. Verify against real data/DB, or explicitly label "mock" / "dữ liệu giả" and name the real-world/DB variants not covered.`,
+        };
+    }
+
+    return null;
+}
+
+function hasPassingRealCheckAfterLastCodeEdit(turnTools, config) {
+    let lastCodeEditIdx = -1;
+    for (let i = turnTools.length - 1; i >= 0; i--) {
+        const t = turnTools[i];
+        if (EDIT_TOOLS.has(t.name) && !isDocPath(getEditedFilePath(t.input))) {
+            lastCodeEditIdx = i;
+            break;
+        }
+    }
+    if (lastCodeEditIdx === -1) return true;
+
+    const afterEdit = turnTools.slice(lastCodeEditIdx + 1);
+    const fileMockSignals = collectTurnFileMockSignals(turnTools);
+    const passingCleanShell = afterEdit.filter(
+        (t) =>
+            SHELL_TOOLS.has(t.name) &&
+            !isNoopCommand(t.input?.command) &&
+            !t.hasError &&
+            !t.results.some((r) => /\[evidence-guard\] FAIL\b/i.test(r)) &&
+            !detectMockTaint(t, fileMockSignals).tainted,
+    );
+
+    if (passingCleanShell.length === 0) return false;
+    if (config.requiredChecks.length === 0) return true;
+
+    return config.requiredChecks.every((req) => {
+        const expected = req.command.trim();
+        if (!expected) return true;
+        return passingCleanShell.some((t) => {
+            const raw = String(t.input?.command ?? '').trim();
+            return raw === expected || unwrapVerifyCommand(raw) === expected;
+        });
+    });
 }
 
 function checkTreeOnStop(input, turnTools) {
@@ -276,6 +527,7 @@ function checkTreeOnStop(input, turnTools) {
                 evalResult.stale.length > 0;
             if (onlyStaleFromDocs) return null;
         }
+        if (hasPassingRealCheckAfterLastCodeEdit(turnTools, config)) return null;
     }
 
     return {
@@ -330,6 +582,11 @@ function main(mode) {
     }
     if (mode === 'stop') {
         const out = handleStop(readStdin());
+        if (out) process.stdout.write(JSON.stringify(out));
+        return;
+    }
+    if (mode === 'subagent-stop') {
+        const out = handleSubagentStop(readStdin());
         if (out) process.stdout.write(JSON.stringify(out));
     }
 }

@@ -16,9 +16,22 @@ const NOOP_HEADS = new Set([
     'type',
     'head',
     'tail',
+    'rg',
+    'ripgrep',
+    'grep',
+    'egrep',
+    'fgrep',
+    'find',
+    'fd',
+    'tree',
+    'wc',
+    'stat',
+    'file',
+    'which',
+    'where',
 ]);
 
-const NOOP_GIT_SUBCOMMANDS = new Set(['status', 'diff', 'log', 'show', 'branch']);
+const NOOP_GIT_SUBCOMMANDS = new Set(['status', 'diff', 'log', 'show', 'branch', 'blame', 'grep', 'rev-parse', 'ls-files']);
 
 /**
  * Returns true if `cmd` is empty or a trivial no-op/read-only inspection command
@@ -74,7 +87,7 @@ function parseVerifyArgs(args) {
         cmdTokens.length === 1
             ? cmdTokens[0].trim()
             : cmdTokens
-                  .map((t) => (/\s/.test(t) ? JSON.stringify(t) : t))
+                  .map((t) => (/[^\w@%+=:,./\\-]/.test(t) ? JSON.stringify(t) : t))
                   .join(' ')
                   .trim();
 
