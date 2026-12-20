@@ -1,16 +1,20 @@
 # evidence-guard
 
-A purely mechanical Claude Code plugin for the **code → verify → commit/PR** workflow. Instead of matching prose phrases with regex, it binds verification results to the exact **Git tree SHA** (`treeHash`) via tamper-resistant receipts stored inside `<git-dir>/evidence-guard.json`.
+A purely mechanical Claude Code / omp plugin for the **code → verify → commit/PR** workflow. Instead of matching prose phrases with regex, it binds verification results to the exact **Git tree SHA** (`treeHash`) via tamper-resistant receipts stored inside `<git-dir>/evidence-guard.json`.
 
+## Ownership
+
+No other plugin is required. Finish any artifacts required by the project or active plugins before verification. If present, `fe-kit` handles implementation and review and `dev-kit` handles push approval. Neither substitutes for verification.
 ## How it works
 
-- **SessionStart (`session-start`)**: injects `RULE.md` into the session context.
+- **SessionStart (`session-start`)**: injects `rules/evidence-guard.md` (frontmatter stripped) into the session context. Under omp the same file is discovered as an always-apply rule, and the extension resolves `${CLAUDE_PLUGIN_ROOT}` in the prepared system prompt.
 - **Verify runner (`verify`)**: Claude must run real checks through `guard.mjs verify -- <cmd>` (or `--all` when `.evidence-guard.json` exists).
   - Refuses trivial no-op commands (`echo`, `true`, `pwd`, `ls`, `git status`, `git diff`, etc.).
   - Executes the command, streams output, computes the canonical Git working tree hash (`HEAD^{tree}` fast path on clean trees, or `git add -A` + `git write-tree` using a temporary `GIT_INDEX_FILE` when dirty), and saves a receipt in `<git-dir>/evidence-guard.json`.
   - Editing even 1 byte afterwards changes `treeHash` and immediately makes previous receipts stale.
-- **Hard Gate (`PreToolUse` on `Bash`)**:
-  - Intercepts `git commit`, `git push`, `git merge`, `gh pr create`, `gh pr merge`, and direct tampering with `evidence-guard.json`.
+- **Hard Gate (`PreToolUse` on `Bash`; omp `tool_call` on `bash`)**:
+  - Intercepts `git commit`, `git push`, `gh pr create`, `gh pr merge`, and direct tampering with `evidence-guard.json`.
+  - Plain `git merge` is intentionally not hard-gated: post-merge verification evidence can only exist after the merge runs, so the stop/commit/push gates enforce verification then.
   - Denies execution if any required check is missing, failed (`exitCode !== 0`), stale (`treeHash` mismatch), or used a different command than configured.
   - Because `treeHash` equals `HEAD^{tree}` after a clean commit, verifying before `git commit` also satisfies `git push` / `gh pr create` without re-running.
 - **Soft Gates (`Stop` & `SubagentStop`)**: pure `command` hooks (`guard.mjs stop` and `guard.mjs subagent-stop`, inspecting `agent_transcript_path` for subagents). They use no LLM call, read the turn transcript first to exit immediately without running `git` on plain Q&A turns, and block once (`stop_hook_active` prevents loops) in these cases:
@@ -37,6 +41,19 @@ Create `.evidence-guard.json` at the repository root to enforce named checks:
 - `requiredChecks`: all listed checks must pass on the target `treeHash` with matching commands.
 - `allowWipCommit`: when `true`, allows `git commit -m "WIP: ..."` without verification.
 
+The commit preflight checks the worktree, not omp's private index. Run push or PR creation separately so the guard checks `HEAD`. If it differs, verify the committed tree in isolation in the same checkout. Do not include unrelated edits.
+
+## omp integration
+
+`package.json` exposes `omp.rules` (`./rules/evidence-guard.md`, `alwaysApply`) and `omp.extensions` (`./extensions/evidence-guard.mjs`). The extension reuses the same gate logic as the Claude hooks:
+
+- `tool_call` on `bash` → mapped to the Claude-shaped `PreToolUse` payload and evaluated by `handlePreToolUse`; deny/ask decisions return `{ block: true, reason }`.
+- `agent_end` → the active session messages are converted to Claude-shaped JSONL in a session-specific temp transcript.
+- `session_stop` → `handleStop` runs against that transcript with `cwd`; a `{ decision: 'block', reason }` is returned unchanged. Unlike the Claude compatibility path, omp does not treat `stop_hook_active` as a bypass: an unverified tree stays blocked until verification passes or the operator interrupts, matching omp's explicit-stop contract.
+- `session_shutdown` → removes the temp transcript.
+
+Adapter errors fail open. Nested Bash calls use the same checks as direct calls. Detection of omp drafts and embedded shell commands in eval is best-effort and assumes the current repository. Dynamic calls can escape detection. omp does not fire `session_stop` for subagents. Their tool calls remain subject to the command gate.
+
 ## CLI usage
 
 ```bash
@@ -55,7 +72,7 @@ node scripts/guard.mjs status
 
 ## Escape hatch
 
-Set `EVIDENCE_GUARD_SKIP=1` in the host shell environment (cannot be spoofed from `Bash` tool command strings) to bypass `PreToolUse` gates when intentionally committing unverified work.
+Set `EVIDENCE_GUARD_SKIP=1` in the host shell environment (cannot be spoofed from `Bash`/`bash` tool command strings) to bypass `PreToolUse`/`tool_call` gates when intentionally committing unverified work.
 
 ## Install & Test
 

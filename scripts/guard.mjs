@@ -57,9 +57,14 @@ const TEST_RUNNER_RE =
     /\b(?:playwright|vitest|jest|cypress|mocha|pytest)\b|(?:npm|pnpm|yarn|bun|npx)\s+[^\n]*\btest\b|\bnode\s+--test\b/i;
 
 export const GUARD_SCRIPT_PATH = fileURLToPath(import.meta.url).replace(/\\/g, '/');
+const RULE_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'rules', 'evidence-guard.md');
 
 export function resolveRuleText(ruleText, scriptPath = GUARD_SCRIPT_PATH) {
     return String(ruleText ?? '').replaceAll('${CLAUDE_PLUGIN_ROOT}/scripts/guard.mjs', scriptPath);
+}
+
+export function stripFrontmatter(text) {
+    return String(text ?? '').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
 }
 
 function getEditedFilePath(input) {
@@ -272,7 +277,7 @@ export function classifyBashGate(command) {
     if (/--help\b|-h\b|--dry-run\b/i.test(cmd)) return null;
 
     if (/\bgit\s+(?:-\S+\s+)*commit\b/i.test(cmd)) return 'commit';
-    if (/\bgit\s+(?:-\S+\s+)*(?:push|merge)\b|\bgh\s+pr\s+(?:create|merge)\b/i.test(cmd)) {
+    if (/\bgit\s+(?:-\S+\s+)*push\b|\bgh\s+pr\s+(?:create|merge)\b/i.test(cmd)) {
         return 'push-or-pr';
     }
 
@@ -547,7 +552,7 @@ function readStdin() {
 function main(mode) {
     if (mode === 'session-start') {
         readStdin();
-        const rule = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'RULE.md'), 'utf8');
+        const rule = stripFrontmatter(fs.readFileSync(RULE_PATH, 'utf8'));
         process.stdout.write(
             JSON.stringify({
                 hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: resolveRuleText(rule) },

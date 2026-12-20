@@ -6,6 +6,12 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import {
+    mapOmpToolInput,
+    mapOmpToolName,
+    ompMessagesToClaudeJsonl,
+} from '../extensions/evidence-guard.mjs';
+
 const GUARD = fileURLToPath(new URL('./guard.mjs', import.meta.url));
 
 const user = (content) => ({ type: 'user', message: { role: 'user', content } });
@@ -324,13 +330,26 @@ test('non-git directory degrades safely without crashing or blocking', (t) => {
     assert.equal(runStop([user('edit'), call('Write', { file_path: 'a.txt' }), result(), say('ok')], nonGit), null);
 });
 
-test('session-start injects updated RULE.md with resolved guard.mjs path', () => {
+test('session-start injects rules/evidence-guard.md without frontmatter and with resolved guard.mjs path', () => {
     const res = runGuard('session-start', {});
     assert.equal(res.exitCode, 0);
     const ctx = res.json.hookSpecificOutput.additionalContext;
+    assert.doesNotMatch(ctx, /^---\r?\n/);
+    assert.doesNotMatch(ctx, /alwaysApply/);
     assert.doesNotMatch(ctx, /\$\{CLAUDE_PLUGIN_ROOT\}/);
     assert.match(ctx, /node "[^"]*\/scripts\/guard\.mjs" verify/);
     assert.match(ctx, /chưa kiểm chứng/);
+});
+
+test('plain git merge is not hard-gated while push and PR commands stay gated', (t) => {
+    const repo = makeTempRepo();
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+
+    assert.equal(runPreToolUse('git merge feature', repo), null);
+    assert.equal(runPreToolUse('git merge --abort', repo), null);
+    assert.equal(runPreToolUse('git push origin main', repo).hookSpecificOutput.permissionDecision, 'deny');
+    assert.equal(runPreToolUse('gh pr create --title "x"', repo).hookSpecificOutput.permissionDecision, 'deny');
+    assert.equal(runPreToolUse('gh pr merge 1', repo).hookSpecificOutput.permissionDecision, 'deny');
 });
 
 test('pre-tool-use block message cites resolved guard.mjs path without CLAUDE_PLUGIN_ROOT', (t) => {
@@ -715,4 +734,198 @@ test('stop avoids ceremonial extra turn when a real passing Bash check ran after
         repo,
     );
     assert.equal(editAfterCheck?.decision, 'block');
+});
+
+test('omp message mapping converts toolCalls and toolResults into Claude-shaped JSONL', () => {
+    assert.equal(mapOmpToolName('bash'), 'Bash');
+    assert.equal(mapOmpToolName('ast_edit'), 'Edit');
+    assert.equal(mapOmpToolName('write'), 'Write');
+    assert.equal(mapOmpToolInput('edit', { path: 'src/app.ts' }).file_path, 'src/app.ts');
+    assert.equal(mapOmpToolInput('read', { file_path: 'a.ts' }).file_path, 'a.ts');
+
+    const jsonl = ompMessagesToClaudeJsonl([
+        { role: 'user', content: 'fix the bug' },
+        {
+            role: 'assistant',
+            content: [
+                { type: 'text', text: 'editing now' },
+                { type: 'toolCall', id: 'c1', name: 'edit', arguments: { path: 'app.js', input: 'diff' } },
+                { type: 'toolCall', id: 'c2', name: 'bash', arguments: { command: 'npm test' } },
+            ],
+        },
+        { role: 'toolResult', toolCallId: 'c1', content: [{ type: 'text', text: 'edited' }], isError: false },
+        { role: 'toolResult', toolCallId: 'c2', content: [{ type: 'text', text: 'boom' }], isError: true },
+        { role: 'assistant', content: [{ type: 'text', text: 'done' }] },
+    ]);
+    const entries = jsonl
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+
+    assert.equal(entries[0].type, 'user');
+    assert.equal(entries[0].message.content, 'fix the bug');
+
+    const toolUses = entries
+        .filter((e) => e.type === 'assistant')
+        .flatMap((e) => e.message.content)
+        .filter((b) => b.type === 'tool_use');
+    assert.deepEqual(
+        toolUses.map((b) => [b.id, b.name]),
+        [['c1', 'Edit'], ['c2', 'Bash']],
+    );
+    assert.equal(toolUses[0].input.file_path, 'app.js');
+    assert.equal(toolUses[1].input.command, 'npm test');
+
+    const results = entries
+        .filter((e) => e.type === 'user')
+        .flatMap((e) => (Array.isArray(e.message.content) ? e.message.content : []))
+        .filter((b) => b.type === 'tool_result');
+    assert.equal(results[0].tool_use_id, 'c1');
+    assert.equal(results[0].is_error, undefined);
+    assert.equal(results[1].tool_use_id, 'c2');
+    assert.equal(results[1].is_error, true);
+    assert.equal(results[1].content, 'boom');
+
+    assert.equal(entries.at(-1).type, 'assistant');
+    assert.equal(entries.at(-1).message.content[0].text, 'done');
+});
+
+test('omp extension gates bash tool_call and session_stop through the shared handlers', async (t) => {
+    const repo = makeTempRepo();
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 2;\n', 'utf8');
+
+    const mod = await import('../extensions/evidence-guard.mjs');
+    const handlers = {};
+    const pi = {
+        setLabel() {},
+        logger: { debug() {}, warn() {} },
+        on(name, fn) {
+            handlers[name] = fn;
+        },
+    };
+    mod.default(pi);
+    for (const event of ['tool_call', 'agent_end', 'session_stop', 'session_shutdown', 'before_agent_start']) {
+        assert.equal(typeof handlers[event], 'function', `missing handler for ${event}`);
+    }
+
+    // tool_call: commit denied, merge allowed, non-bash ignored
+    const blocked = await handlers.tool_call(
+        { type: 'tool_call', toolCallId: 't1', toolName: 'bash', input: { command: 'git commit -m "x"' } },
+        { cwd: repo },
+    );
+    assert.equal(blocked.block, true);
+    assert.match(blocked.reason, /evidence-guard/);
+    assert.equal(
+        await handlers.tool_call(
+            { type: 'tool_call', toolCallId: 't2', toolName: 'bash', input: { command: 'git merge feature' } },
+            { cwd: repo },
+        ),
+        undefined,
+    );
+    assert.equal(
+        await handlers.tool_call(
+            { type: 'tool_call', toolCallId: 't3', toolName: 'write', input: { path: 'x.js' } },
+            { cwd: repo },
+        ),
+        undefined,
+    );
+    // nested bash calls are real executions and stay gated
+    const nested = await handlers.tool_call(
+        { type: 'tool_call', toolCallId: 't4', parentToolCallId: 't1', toolName: 'bash', input: { command: 'git commit -m "x"' } },
+        { cwd: repo },
+    );
+    assert.equal(nested.block, true);
+
+    // eval cells using omp's commit namespace or embedded git commands stay gated
+    const evalCommit = await handlers.tool_call(
+        { type: 'tool_call', toolCallId: 't5', toolName: 'eval', input: { language: 'js', code: 'const d = await commit.draft(); await d.commit("x")' } },
+        { cwd: repo },
+    );
+    assert.equal(evalCommit.block, true);
+    assert.match(evalCommit.reason, /evidence-guard/);
+    assert.equal(handlers.tool_call({ toolName: 'eval', input: { code: 'await db.commit()' } }, { cwd: repo }), undefined);
+    const evalGitCommit = await handlers.tool_call(
+        { type: 'tool_call', toolCallId: 't6', toolName: 'eval', input: { language: 'js', code: 'await sh`git commit -m "x"`' } },
+        { cwd: repo },
+    );
+    assert.equal(evalGitCommit.block, true);
+    assert.match(evalGitCommit.reason, /evidence-guard/);
+    const evalPush = await handlers.tool_call(
+        { type: 'tool_call', toolCallId: 't7', toolName: 'eval', input: { language: 'js', code: 'await sh`git push origin main`' } },
+        { cwd: repo },
+    );
+    assert.equal(evalPush.block, true);
+    assert.equal(
+        await handlers.tool_call(
+            { type: 'tool_call', toolCallId: 't8', toolName: 'eval', input: { language: 'js', code: 'console.log("ok")' } },
+            { cwd: repo },
+        ),
+        undefined,
+    );
+
+    // agent_end + session_stop: unverified code edit blocks
+    await handlers.agent_end(
+        {
+            type: 'agent_end',
+            messages: [
+                { role: 'user', content: 'fix' },
+                { role: 'assistant', content: [{ type: 'toolCall', id: 'e1', name: 'edit', arguments: { path: 'app.js' } }] },
+                { role: 'toolResult', toolCallId: 'e1', content: [{ type: 'text', text: 'ok' }], isError: false },
+                { role: 'assistant', content: [{ type: 'text', text: 'done' }] },
+            ],
+        },
+        { cwd: repo, sessionManager: { getSessionId: () => 's1' } },
+    );
+    const stop = await handlers.session_stop(
+        { type: 'session_stop', session_id: 's1', stop_hook_active: false, messages: [] },
+        { cwd: repo, sessionManager: { getSessionId: () => 's1' } },
+    );
+    assert.equal(stop.decision, 'block');
+    assert.match(stop.reason, /evidence-guard/);
+
+    // omp explicit stop blocks keep enforcing until verification passes; stop_hook_active is not a bypass
+    const activeStop = await handlers.session_stop(
+        { type: 'session_stop', session_id: 's1', stop_hook_active: true, messages: [] },
+        { cwd: repo, sessionManager: { getSessionId: () => 's1' } },
+    );
+    assert.equal(activeStop.decision, 'block');
+    const draft = { toolName: 'eval', input: { code: 'await d.commit("x")' } };
+    const verified = runGuard('verify', undefined, { cwd: repo, args: ['--', 'node', '--check', 'app.js'] });
+    assert.equal(verified.exitCode, 0);
+    assert.equal(handlers.tool_call(draft, { cwd: repo }), undefined);
+    assert.equal(handlers.tool_call({ toolName: 'bash', input: { command: 'git push' } }, { cwd: repo }).block, true);
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 3;\n');
+    assert.equal(handlers.tool_call(draft, { cwd: repo }).block, true);
+    handlers.session_shutdown({ session_id: 's1' }, { cwd: repo });
+
+    // before_agent_start resolves the guard path inside the injected rule
+    const resolved = await handlers.before_agent_start(
+        {
+            type: 'before_agent_start',
+            reason: 'prompt',
+            prompt: 'x',
+            systemPrompt: ['base', 'run node "${CLAUDE_PLUGIN_ROOT}/scripts/guard.mjs" verify --all'],
+        },
+        { cwd: repo },
+    );
+    assert.doesNotMatch(resolved.systemPrompt[1], /\$\{CLAUDE_PLUGIN_ROOT\}/);
+    assert.match(resolved.systemPrompt[1], /scripts\/guard\.mjs/);
+    const resolvedString = await handlers.before_agent_start(
+        {
+            type: 'before_agent_start',
+            reason: 'prompt',
+            prompt: 'x',
+            systemPrompt: 'run node "${CLAUDE_PLUGIN_ROOT}/scripts/guard.mjs" verify --all',
+        },
+        { cwd: repo },
+    );
+    assert.doesNotMatch(resolvedString.systemPrompt, /\$\{CLAUDE_PLUGIN_ROOT\}/);
+    assert.equal(
+        await handlers.before_agent_start(
+            { type: 'before_agent_start', reason: 'prompt', prompt: 'x', systemPrompt: ['nothing to resolve'] },
+            { cwd: repo },
+        ),
+        undefined,
+    );
 });

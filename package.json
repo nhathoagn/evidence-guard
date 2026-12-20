@@ -1,0 +1,20 @@
+{
+  "name": "evidence-guard",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Blocks parity, no-bug and merge-ready claims that have no real-run evidence.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nhathoagn/evidence-guard.git"
+  },
+  "omp": {
+    "name": "evidence-guard",
+    "description": "Blocks parity, no-bug and merge-ready claims that have no real-run evidence.",
+    "rules": ["./rules/evidence-guard.md"],
+    "extensions": ["./extensions/evidence-guard.mjs"]
+  },
+  "scripts": {
+    "test": "node --test scripts/guard.test.mjs"
+  }
+}
