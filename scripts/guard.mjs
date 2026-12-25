@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getGitState } from './fingerprint.mjs';
-import { evaluateReceipts, loadConfig } from './receipt.mjs';
+import { evaluateReceipts, loadConfig, loadConfigFromCwd } from './receipt.mjs';
 import { isNoopCommand, runVerify } from './verify.mjs';
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
@@ -13,11 +13,11 @@ const FILE_READ_MCP_RE = /^mcp__(?:filesystem|files)__(?:read|list|search|get)/i
 const CLAIM_PATTERNS = [
     {
         kind: 'legacy parity',
-        re: /giống (?:hệt )?(?:với )?hệ (?:thống )?cũ|khớp (?:hệt |hoàn toàn )?(?:với )?hệ (?:thống )?cũ|tương đương (?:với )?hệ (?:thống )?cũ|\b(?:matches|identical to|same as|equivalent to|parity with) (?:the )?legacy\b/i,
+        re: /giống (?:hệt )?(?:với )?hệ (?:thống )?cũ|khớp (?:hệt |hoàn toàn )?(?:với )?hệ (?:thống )?cũ|\b(?:matches|identical to|same as|parity with) (?:the )?legacy\b/i,
     },
     {
         kind: 'bug-freeness',
-        re: /không (?:có|còn|phát hiện) (?:lỗi|bug|vấn đề|finding)(?: nào)?|hết (?:lỗi|bug)|sạch (?:lỗi|bug)|\b(?:0|zero|no)\s+findings?\b|\bfindings?\s*:\s*(?:0|none)\b|\bno (?:more )?(?:bugs|issues|defects|regressions)\b|\bbug[- ]free\b|\bzero (?:bugs|issues|regressions)\b/i,
+        re: /không (?:có|còn|phát hiện) (?:bug|finding)(?: nào)?|không còn lỗi|hết (?:lỗi|bug)|sạch (?:lỗi|bug)|\b(?:0|zero|no)\s+findings?\b|\bfindings?\s*:\s*(?:0|none)\b|\bno (?:more )?(?:bugs|defects|regressions)\b|\bbug[- ]free\b|\bzero (?:bugs|regressions)\b/i,
     },
     {
         kind: 'merge readiness',
@@ -25,8 +25,20 @@ const CLAIM_PATTERNS = [
     },
 ];
 
+const STRICT_CLAIM_PATTERNS = [
+    ...CLAIM_PATTERNS,
+    {
+        kind: 'legacy parity',
+        re: /tương đương (?:với )?hệ (?:thống )?cũ|\bequivalent to (?:the )?legacy\b/i,
+    },
+    {
+        kind: 'bug-freeness',
+        re: /không (?:có|phát hiện) (?:lỗi|vấn đề)(?: nào)?|\bno (?:more )?issues\b|\bzero issues\b/i,
+    },
+];
+
 const HEDGE_RE =
-    /chưa kiểm chứng|chưa xác nhận|chưa chắc|chưa (?:giống|khớp|đạt|sẵn sàng)|không (?:khớp|giống)|có thể|\bunverified\b|\bnot (?:verified|yet|ready|safe)\b|\bmay\b|\bmight\b|\bprobably\b/i;
+    /chưa kiểm chứng|chưa xác nhận|chưa chắc|chưa (?:giống|khớp|đạt|sẵn sàng)|không (?:khớp|giống)|có thể|\bnếu\b|giả sử|theo (?:code|mã nguồn)(?: hiện tại)?|dựa (?:trên|vào) code|về (?:mặt )?lý thuyết|\bunverified\b|\bnot (?:verified|yet|ready|safe)\b|\bbased on (?:the )?(?:code|source|reading)\b|\b(?:if|when|whenever|unless|assuming|would|should|could|may|might|probably|theoretically)\b/i;
 
 const MOCK_INDICATORS = [
     {
@@ -71,8 +83,30 @@ function getEditedFilePath(input) {
     return String(input?.file_path ?? input?.notebook_path ?? '').trim();
 }
 
+const NON_CODE_BASENAME_RE =
+    /^(?:license|copying|notice|authors|contributors|changelog|\.gitignore|\.gitattributes|\.editorconfig)$/i;
+
 function isDocPath(filePath) {
-    return /\.(md|mdx|txt|rst)$/i.test(filePath);
+    const normalized = String(filePath ?? '').replace(/\\/g, '/').trim();
+    if (!normalized) return false;
+    if (/\.(md|mdx|txt|rst)$/i.test(normalized)) return true;
+    if (/(?:^|\/)(?:docs|works)\//i.test(normalized)) return true;
+    const base = path.posix.basename(normalized);
+    return NON_CODE_BASENAME_RE.test(base);
+}
+
+function isPathInsideRoot(filePath, cwd, root) {
+    const raw = String(filePath ?? '').trim();
+    if (!raw) return false;
+    const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(cwd, raw);
+    let child = resolved;
+    let parent = path.resolve(root);
+    if (process.platform === 'win32' || process.platform === 'darwin') {
+        child = child.toLowerCase();
+        parent = parent.toLowerCase();
+    }
+    const rel = path.relative(parent, child);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
 function isVerifyBashTool(tool) {
@@ -168,10 +202,12 @@ function stripQuoted(text) {
 /**
  * Returns the first unhedged certainty claim in `text`, or null. Quoted text and code are ignored.
  */
-export function findUnverifiedClaim(text) {
+export function findUnverifiedClaim(text, mode = 'signoff-only') {
+    if (mode === 'off') return null;
+    const patterns = mode === 'strict' ? STRICT_CLAIM_PATTERNS : CLAIM_PATTERNS;
     for (const sentence of stripQuoted(String(text ?? '')).split(/(?<![0-9])\.(?![0-9])|[!?\n]+/)) {
         if (HEDGE_RE.test(sentence)) continue;
-        for (const { kind, re } of CLAIM_PATTERNS) {
+        for (const { kind, re } of patterns) {
             const match = sentence.match(re);
             if (match) return { kind, phrase: match[0] };
         }
@@ -366,6 +402,8 @@ function evaluateStop(input, mode) {
         Boolean(input?.agent_transcript_path);
     const transcriptPath = isSubagent ? input?.agent_transcript_path : input?.transcript_path;
     const hasTranscript = Boolean(transcriptPath && fs.existsSync(transcriptPath));
+    const cwd = input?.cwd || process.cwd();
+    const claimMode = loadConfigFromCwd(cwd).claimCheck;
 
     if (hasTranscript) {
         const turn = lastTurn(readJsonl(transcriptPath));
@@ -373,7 +411,7 @@ function evaluateStop(input, mode) {
             turn.finalText = input.last_assistant_message;
         }
         const editedCode = hasCodeEdit(turn.tools);
-        const claim = findUnverifiedClaim(turn.finalText);
+        const claim = findUnverifiedClaim(turn.finalText, claimMode);
 
         if (!editedCode && !claim) return null;
 
@@ -388,16 +426,12 @@ function evaluateStop(input, mode) {
     }
 
     if (typeof input?.last_assistant_message === 'string') {
-        const claim = findUnverifiedClaim(input.last_assistant_message);
+        const claim = findUnverifiedClaim(input.last_assistant_message, claimMode);
         if (claim) {
             return checkClaimOnStop({ tools: [], finalText: input.last_assistant_message }, claim);
         }
-        return null;
     }
 
-    if (!isSubagent) {
-        return checkTreeOnStop(input, null);
-    }
     return null;
 }
 
@@ -462,11 +496,12 @@ function checkClaimOnStop(turn, claim = findUnverifiedClaim(turn.finalText)) {
     return null;
 }
 
-function hasPassingRealCheckAfterLastCodeEdit(turnTools, config) {
+function hasPassingRealCheckAfterLastCodeEdit(turnTools, config, cwd, root) {
     let lastCodeEditIdx = -1;
     for (let i = turnTools.length - 1; i >= 0; i--) {
         const t = turnTools[i];
-        if (EDIT_TOOLS.has(t.name) && !isDocPath(getEditedFilePath(t.input))) {
+        const filePath = getEditedFilePath(t.input);
+        if (EDIT_TOOLS.has(t.name) && !isDocPath(filePath) && isPathInsideRoot(filePath, cwd, root)) {
             lastCodeEditIdx = i;
             break;
         }
@@ -502,6 +537,15 @@ function checkTreeOnStop(input, turnTools) {
     const gitState = getGitState(cwd);
     if (!gitState || !gitState.dirty) return null;
 
+    if (turnTools) {
+        const repoCodeEdits = turnTools.filter(({ name, input: inp }) => {
+            if (!EDIT_TOOLS.has(name)) return false;
+            const filePath = getEditedFilePath(inp);
+            return !isDocPath(filePath) && isPathInsideRoot(filePath, cwd, gitState.root);
+        });
+        if (repoCodeEdits.length === 0) return null;
+    }
+
     const config = loadConfig(gitState.root);
     const evalResult = evaluateReceipts({
         gitDir: gitState.gitDir,
@@ -525,14 +569,17 @@ function checkTreeOnStop(input, turnTools) {
                 .filter(({ name }) => EDIT_TOOLS.has(name));
             const onlyStaleFromDocs =
                 editsAfterVerify.length > 0 &&
-                editsAfterVerify.every(({ input: inp }) => isDocPath(getEditedFilePath(inp))) &&
+                editsAfterVerify.every(({ input: inp }) => {
+                    const filePath = getEditedFilePath(inp);
+                    return isDocPath(filePath) || !isPathInsideRoot(filePath, cwd, gitState.root);
+                }) &&
                 evalResult.missing.length === 0 &&
                 evalResult.failed.length === 0 &&
                 evalResult.mismatched.length === 0 &&
                 evalResult.stale.length > 0;
             if (onlyStaleFromDocs) return null;
         }
-        if (hasPassingRealCheckAfterLastCodeEdit(turnTools, config)) return null;
+        if (hasPassingRealCheckAfterLastCodeEdit(turnTools, config, cwd, gitState.root)) return null;
     }
 
     return {

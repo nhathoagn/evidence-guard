@@ -929,3 +929,87 @@ test('omp extension gates bash tool_call and session_stop through the shared han
         undefined,
     );
 });
+
+test('plain Q&A explanations, conditional sentences, non-repo edits, and missing transcripts do not trigger false verify blocks', (t) => {
+    const repo = makeTempRepo();
+    const externalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eg-ext-'));
+    t.after(() => {
+        fs.rmSync(repo, { recursive: true, force: true });
+        fs.rmSync(externalDir, { recursive: true, force: true });
+    });
+
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 2;\n', 'utf8');
+
+    const qaAllowed = [
+        'Cách viết này không có vấn đề gì về mặt cú pháp.',
+        'API sẽ trả về 200 nếu không có lỗi xảy ra.',
+        'There are no issues with using a plain object here.',
+        'Hàm này về mặt thiết kế tương đương với hệ cũ ở phần format.',
+        'Theo code hiện tại thì màn này giống hệ cũ.',
+        'Based on the code, this screen matches legacy behavior.',
+        'If all tests pass, this branch would be ready to merge.',
+    ];
+    for (const text of qaAllowed) {
+        const out = runStop([user('hỏi đáp'), call('Read', { file_path: 'app.js' }), result(), say(text)], repo);
+        assert.equal(out, null, text);
+    }
+
+    // Writing a file outside the git repo (e.g., scratch/plan JSON) while repo is already dirty does not block
+    const externalFile = path.join(externalDir, 'plan.json');
+    fs.writeFileSync(externalFile, '{"ok":true}\n', 'utf8');
+    const externalEdit = runStop(
+        [user('plan'), call('Write', { file_path: externalFile }), result(), say('Đã ghi file plan.')],
+        repo,
+    );
+    assert.equal(externalEdit, null);
+
+    // Editing docs/** or .gitignore while repo is dirty does not block
+    const docsEdit = runStop(
+        [user('docs'), call('Write', { file_path: 'docs/diagram.svg' }), result(), say('Đã cập nhật sơ đồ.')],
+        repo,
+    );
+    assert.equal(docsEdit, null);
+    const gitignoreEdit = runStop(
+        [user('ignore'), call('Edit', { file_path: '.gitignore' }), result(), say('Đã thêm ignore.')],
+        repo,
+    );
+    assert.equal(gitignoreEdit, null);
+
+    // Missing transcript_path on a dirty repo degrades safely instead of blocking Q&A
+    const missingTranscript = runGuard('stop', { cwd: repo }, { cwd: repo }).json;
+    assert.equal(missingTranscript, null);
+});
+
+test('claimCheck config supports strict and off modes while keeping research SubagentStop active by default', (t) => {
+    const repo = makeTempRepo();
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+
+    // Default (signoff-only): research subagent making definitive parity/bug-free claim without check is still blocked
+    const researchBlocked = runSubagentStop(
+        [
+            user('Research parity'),
+            call('Read', { file_path: 'app.js' }),
+            result('export const v = 1;'),
+            say('Đã kiểm tra code, màn này khớp hệ cũ và không có bug.'),
+        ],
+        repo,
+    );
+    assert.equal(researchBlocked?.decision, 'block');
+    assert.match(researchBlocked.reason, /no real check/);
+
+    // strict mode also catches broader phrases like "không có vấn đề"
+    fs.writeFileSync(path.join(repo, '.evidence-guard.json'), JSON.stringify({ claimCheck: 'strict' }), 'utf8');
+    const strictBlocked = runStop(
+        [user('q'), call('Read', { file_path: 'app.js' }), result(), say('Luồng này không có vấn đề.')],
+        repo,
+    );
+    assert.equal(strictBlocked?.decision, 'block');
+
+    // off mode disables claim checks on Stop and SubagentStop
+    fs.writeFileSync(path.join(repo, '.evidence-guard.json'), JSON.stringify({ claimCheck: 'off' }), 'utf8');
+    const offAllowed = runSubagentStop(
+        [user('Research'), call('Read', { file_path: 'app.js' }), result(), say('Khớp hệ cũ, 0 findings.')],
+        repo,
+    );
+    assert.equal(offAllowed, null);
+});

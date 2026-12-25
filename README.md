@@ -18,11 +18,11 @@ No other plugin is required. Finish any artifacts required by the project or act
   - Denies execution if any required check is missing, failed (`exitCode !== 0`), stale (`treeHash` mismatch), or used a different command than configured.
   - Because `treeHash` equals `HEAD^{tree}` after a clean commit, verifying before `git commit` also satisfies `git push` / `gh pr create` without re-running.
 - **Soft Gates (`Stop` & `SubagentStop`)**: pure `command` hooks (`guard.mjs stop` and `guard.mjs subagent-stop`, inspecting `agent_transcript_path` for subagents). They use no LLM call, read the turn transcript first to exit immediately without running `git` on plain Q&A turns, and block once (`stop_hook_active` prevents loops) in these cases:
-  - **Unverified code edit**: the last turn edited a non-doc file (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`), and neither `<git-dir>/evidence-guard.json` has a valid passing receipt for the current `treeHash` nor a real (non-noop, non-mock) passing shell check ran after the final code edit in the turn. (`PreToolUse` still strictly enforces `treeHash` receipts before `git commit` / `git push` / `gh pr create`.) Git runs only for turns with code edits.
-  - **Unverified certainty claim**: the final answer claims legacy parity (`"khớp hệ cũ"`), bug-freeness / clean review (`"không có bug"`, `"0 findings"`), or merge readiness (`"đạt để merge"`), and any of the following holds:
+  - **Unverified code edit**: the last turn edited a code file inside the repository (ignoring docs/notes like `*.md`/`*.txt`/`docs/**`/`works/**` and files outside the repo), and neither `<git-dir>/evidence-guard.json` has a valid passing receipt for the current `treeHash` nor a real (non-noop, non-mock) passing shell check ran after the final code edit in the turn. (`PreToolUse` still strictly enforces `treeHash` receipts before `git commit` / `git push` / `gh pr create`.) Git runs only for turns with repo code edits.
+  - **Unverified certainty claim** (also enforced on research/review subagents via `SubagentStop`): the final answer makes a definitive claim of legacy parity (`"khớp hệ cũ"`), bug-freeness / clean review (`"không có bug"`, `"0 findings"`), or merge readiness (`"đạt để merge"`), and any of the following holds:
     1. No real passing runtime check ran in the turn (no-op commands like `rg`/`grep`/`find`/`git diff` and file-read MCP tools are rejected, as are failed `is_error` runs).
     2. The only passing checks relied on mock/fake data (`page.route`, `route.fulfill`, `mockResolvedValue`, `msw`, or custom mock/fixture files) without explicitly labeling `"mock"` / `"dữ liệu giả"` and naming the uncovered real-world/DB variants.
-  - Execution evidence and mock taint are validated directly from `turn.tools` + `tool_result` in the transcript so real passing runs do not trigger extra turns over prose formatting. Hedged sentences (`chưa kiểm chứng`, `unverified`, `may`...), negated claims, and text in quotes or code are ignored when scanning for certainty claims.
+  - Execution evidence and mock taint are validated directly from `turn.tools` + `tool_result` in the transcript so real passing runs do not trigger extra turns over prose formatting. Hedged, conditional, or static-analysis sentences (`chưa kiểm chứng`, `unverified`, `nếu`, `theo code hiện tại`, `if`, `may`...), negated claims, and text in quotes or code are ignored when scanning for certainty claims.
 
 ## Repo configuration (optional)
 
@@ -34,12 +34,14 @@ Create `.evidence-guard.json` at the repository root to enforce named checks:
     { "name": "test", "command": "npm test" },
     { "name": "parity", "command": "node scripts/side-by-side.mjs" }
   ],
-  "allowWipCommit": false
+  "allowWipCommit": false,
+  "claimCheck": "signoff-only"
 }
 ```
 
 - `requiredChecks`: all listed checks must pass on the target `treeHash` with matching commands.
 - `allowWipCommit`: when `true`, allows `git commit -m "WIP: ..."` without verification.
+- `claimCheck`: `"signoff-only"` (default, checks definitive parity / bug-free / 0 findings / merge-ready claims while ignoring conversational Q&A), `"strict"` (also checks broader phrases like `"không có vấn đề"` / `"no issues"`), or `"off"` (disables claim checks on `Stop`/`SubagentStop`).
 
 The commit preflight checks the worktree, not omp's private index. Run push or PR creation separately so the guard checks `HEAD`. If it differs, verify the committed tree in isolation in the same checkout. Do not include unrelated edits.
 

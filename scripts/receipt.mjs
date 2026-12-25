@@ -4,6 +4,8 @@ import path from 'node:path';
 export const RECEIPT_FILENAME = 'evidence-guard.json';
 export const CONFIG_FILENAME = '.evidence-guard.json';
 
+const VALID_CLAIM_CHECK_MODES = new Set(['signoff-only', 'strict', 'off']);
+
 export function receiptPath(gitDir) {
     return path.join(gitDir, RECEIPT_FILENAME);
 }
@@ -13,7 +15,7 @@ export function receiptPath(gitDir) {
  */
 export function loadConfig(root) {
     const configPath = path.join(root, CONFIG_FILENAME);
-    const defaults = { requiredChecks: [], allowWipCommit: false };
+    const defaults = { requiredChecks: [], allowWipCommit: false, claimCheck: 'signoff-only' };
     if (!fs.existsSync(configPath)) return defaults;
 
     try {
@@ -26,12 +28,36 @@ export function loadConfig(root) {
                       command: typeof item.command === 'string' ? item.command.trim() : '',
                   }))
             : [];
+        const rawClaimCheck = typeof raw.claimCheck === 'string' ? raw.claimCheck.trim().toLowerCase() : '';
+        const claimCheck = VALID_CLAIM_CHECK_MODES.has(rawClaimCheck) ? rawClaimCheck : 'signoff-only';
         return {
             requiredChecks,
             allowWipCommit: Boolean(raw.allowWipCommit),
+            claimCheck,
         };
     } catch {
         return defaults;
+    }
+}
+
+/**
+ * Walks up from `cwd` without spawning `git` to load `.evidence-guard.json` if present.
+ */
+export function loadConfigFromCwd(cwd = process.cwd()) {
+    let dir = path.resolve(cwd);
+    for (;;) {
+        const candidate = path.join(dir, CONFIG_FILENAME);
+        if (fs.existsSync(candidate)) {
+            return loadConfig(dir);
+        }
+        if (fs.existsSync(path.join(dir, '.git'))) {
+            return { requiredChecks: [], allowWipCommit: false, claimCheck: 'signoff-only' };
+        }
+        const parent = path.dirname(dir);
+        if (parent === dir) {
+            return { requiredChecks: [], allowWipCommit: false, claimCheck: 'signoff-only' };
+        }
+        dir = parent;
     }
 }
 
