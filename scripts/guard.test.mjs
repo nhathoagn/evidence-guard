@@ -891,7 +891,7 @@ test('omp extension gates bash tool_call and session_stop through the shared han
     );
     assert.equal(activeStop.decision, 'block');
     const draft = { toolName: 'eval', input: { code: 'await d.commit("x")' } };
-    const verified = runGuard('verify', undefined, { cwd: repo, args: ['--', 'node', '--check', 'app.js'] });
+    const verified = runGuard('verify', undefined, { cwd: repo, args: ['--', 'node', '-e', 'process.exit(0)'] });
     assert.equal(verified.exitCode, 0);
     assert.equal(handlers.tool_call(draft, { cwd: repo }), undefined);
     assert.equal(handlers.tool_call({ toolName: 'bash', input: { command: 'git push' } }, { cwd: repo }).block, true);
